@@ -12,10 +12,72 @@ import {createSourceFragmentRenderer} from '../src/server/documents/visual-fragm
 import {assembleDocumentReading} from '../src/utils/document-reading-history.ts';
 const hook=registerHooks({resolve(s,c,n){if(s==='@/utils/supabase/server')return {url:'data:text/javascript,export const createClient=async()=>globalThis.__fragmentAccessDb;',shortCircuit:true};return n(s,c);}});
 const fragmentRoute=await import('../src/app/api/documents/reading/fragment/route.ts').catch(e=>{if(e.code==='ERR_MODULE_NOT_FOUND')return {};throw e;});
-const readingRoute=await import('../src/app/api/documents/reading/route.ts');hook.deregister();
+const readingRoute=await import('../src/app/api/documents/reading/route.ts');
+const ownerLengthRoute=await import('../src/app/api/documents/owner-confirmed-length/route.ts').catch(e=>{if(e.code==='ERR_MODULE_NOT_FOUND')return {};throw e;});
+hook.deregister();
 const fragmentView=await import('../src/components/documents/DocumentReadingFragments.tsx').catch(e=>{if(e.code==='ERR_MODULE_NOT_FOUND')return {};throw e;});
 const {DocumentSourceView}=await import('../src/components/documents/DocumentSourceView.tsx');
 const actions=await import('../src/components/documents/documentAiApi.ts');
+
+test('owner measurement links to the correct edition and leaves the page partially read',()=>{
+ const projectId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',documentId='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',hash='a'.repeat(64);
+ const row=sourceDocument({id:documentId,project_id:projectId,title:'drawing.pdf',content_hash:hash,
+  parsed_json:{source_reading:{totalPages:6,readPages:[1],unreadablePages:[6]},
+   source_reading_owner_confirmed_length:{sourceHash:hash,page:6,metres:12,printedLabel:'12.00',location:'בין שני הסימונים'}}});
+ const render=document=>renderToStaticMarkup(React.createElement(DocumentSourceView,{document}));
+ const html=render(row);
+ assert.match(html,/12 מטר — אושר על ידי בעל הפרויקט/u);
+ assert.match(html,/12\.00/u);
+ assert.match(html,/בין שני הסימונים/u);
+ const href=html.match(/href="([^"]+)"[^>]*>פתיחת עמוד 6 במקור/u)?.[1];
+ assert.ok(href,'the owner confirmation must link to page 6 of the original');
+ const original=new URL(href.replaceAll('&amp;','&'),'http://localhost');
+ assert.equal(original.pathname,'/api/documents/file');
+ assert.deepEqual(Object.fromEntries(original.searchParams),{projectId,documentId,sourceHash:hash,renderPage:'6'});
+ assert.match(html,/הקריאה לא הושלמה/u);
+ assert.match(html,/עמודים שלא נקראו: .*6/u);
+ assert.doesNotMatch(render({...row,content_hash:'b'.repeat(64)}),/אושר על ידי בעל הפרויקט/u);
+});
+
+test('saving an owner measurement preserves reading evidence and refuses stale or concurrent updates',async()=>{
+ assert.equal(typeof ownerLengthRoute.POST,'function','Owner confirmation endpoint is required');
+ const projectId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',documentId='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+ const ownerId='cccccccc-cccc-4ccc-8ccc-cccccccccccc',sourceHash='a'.repeat(64);
+ const reading={format:'PDF',sourceHash,expectedUnits:[{locations:[{page:6}]}]};
+ const row={id:documentId,project_id:projectId,title:'drawing.pdf',content_hash:sourceHash,xmin:'42',
+  parsed_json:{source_reading:reading,source_reading_history:[{text:'previous read'}],other:'keep'}};
+ const pending={projectId,documentId,sourceHash,page:6,metres:12,printedLabel:'12.00',location:'בין שני הסימונים'};
+ let writes=0,conflict=false,signedIn=true,ownsProject=true;
+ globalThis.__fragmentAccessDb={auth:{getUser:async()=>({data:{user:signedIn?{id:ownerId}:null},error:null})},from(table){
+  const filters={};
+  const query={select:()=>query,eq:(k,v)=>{filters[k]=v;return query;},maybeSingle:async()=>({data:table==='projects'
+    ? !ownsProject&&filters.contractor_id===ownerId?null:{id:projectId}
+    : structuredClone(row),error:null}),
+    update(value){
+     assert.deepEqual(Object.keys(value),['parsed_json']);
+     writes++;
+     return Object.assign(query,{then(resolve){assert.deepEqual(filters,{id:documentId,project_id:projectId,content_hash:sourceHash,xmin:'42'});
+      if(!conflict)row.parsed_json=value.parsed_json;
+      resolve({error:null,count:conflict?0:1});
+     }});
+    }};
+  return query;
+ }};
+ const save=(value={})=>ownerLengthRoute.POST(new Request('http://localhost/api/documents/owner-confirmed-length',{
+  method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...pending,...value})}));
+ signedIn=false;assert.equal((await save()).status,401);signedIn=true;
+ ownsProject=false;assert.equal((await save()).status,403);ownsProject=true;
+ assert.equal((await save({sourceHash:'b'.repeat(64)})).status,409);
+ assert.equal((await save({page:7})).status,400);
+ assert.equal(writes,0);
+ conflict=true;assert.equal((await save()).status,409);assert.equal(row.parsed_json.source_reading_owner_confirmed_length,undefined);
+ conflict=false;assert.equal((await save()).status,200);assert.equal((await save()).status,200);assert.equal(writes,2);
+ assert.equal((await save({metres:18})).status,409);
+ assert.deepEqual(row.parsed_json.source_reading,reading);
+ assert.deepEqual(row.parsed_json.source_reading_history,[{text:'previous read'}]);
+ assert.equal(row.parsed_json.other,'keep');
+ assert.equal(row.parsed_json.source_reading_owner_confirmed_length.confirmedBy,ownerId);
+});
 
 async function fixture(disputes=1){
  const f=await fragmentReadingFixture({kind:'IMAGE_FRAME',disputes}),manifest=await buildVisualSourceManifest(f.bytes,'source.png'),unit=manifest.units[0],view=unit.views[0],base=f.base;

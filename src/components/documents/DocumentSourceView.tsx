@@ -15,6 +15,7 @@ import type {MsgReadingProof} from '@/utils/msg-source-types';
 import type {RegistryUnit} from '@/utils/visual-source-reading';
 import type {VerifiedUnit} from '@/utils/visual-source-reading';
 import {DocumentReadingFragments} from './DocumentReadingFragments';
+import {OWNER_CONFIRMED_LENGTH, parseOwnerConfirmedLength} from '@/utils/document-owner-confirmed-length';
 
 function wordPartLabel(part: unknown) {
   return visualSourceLocationLabel({part:typeof part==='string'?part:undefined});
@@ -73,6 +74,10 @@ export function DocumentSourceView({ document, fullText, visualDescriptions, rea
     const [part,reason]=issue.split(':');return [{part:wordPartLabel(part),reason:reason==='CONTENT_NOT_POSITIONED_BY_PARSER'?'מיקום הטקסט בחלק זה לא אומת':'קריאת החלק טרם אומתה במלואה'}];
   }):[];
   const pdf = /\.pdf(?:$|[?#])/i.test(String(document.title || document.storage_path || document.file_url || ''));
+  const ownerLength = pdf ? parseOwnerConfirmedLength(document.parsed_json?.[OWNER_CONFIRMED_LENGTH]) : null;
+  const ownerLengthLink = ownerLength && document.project_id && ownerLength.sourceHash === document.content_hash
+    ? '/api/documents/file?' + new URLSearchParams({projectId: document.project_id, documentId: document.id,
+        sourceHash: ownerLength.sourceHash, renderPage: String(ownerLength.page)}) : null;
   const pages = visualMatches&&visual?.format==='PDF'?units.length:typeof reading?.totalPages === 'number' && Number.isInteger(reading.totalPages) && reading.totalPages > 0 ? reading.totalPages : null;
   const readPages = visualMatches&&visual?.format==='PDF'?confirmedUnits.flatMap(unit=>Array.isArray(unit.locations)?unit.locations.flatMap(location=>location&&typeof location.page==='number'?[location.page]:[]):[]):Array.isArray(reading?.readPages) ? [...new Set(reading.readPages.filter((value): value is number => Number.isInteger(value) && Number(value) > 0 && (!pages || Number(value) <= pages)))] : [];
   const unread = Array.isArray(reading?.unreadablePages) ? reading.unreadablePages.filter((value): value is number => Number.isInteger(value) && Number(value) > 0) : [];
@@ -84,6 +89,12 @@ export function DocumentSourceView({ document, fullText, visualDescriptions, rea
   return <section className="ti-source-view" data-source-status={readiness.status} data-document-marker={marker} aria-label="מקור המסמך">
     <div className="ti-source-view__header"><FileText size={20} aria-hidden="true" /><h3 className="ti-section-title">מקור המסמך</h3></div>
     <p className="ti-source-name"><BidiText kind="file" value={document.title || 'מסמך ללא שם'} /></p>
+    {ownerLength && ownerLengthLink && <Feedback tone="info">
+      <p>{`${ownerLength.metres} מטר — אושר על ידי בעל הפרויקט`}</p>
+      <p>המידה בשרטוט <BidiText kind="code" value={ownerLength.printedLabel} /></p>
+      <p>{ownerLength.location}</p>
+      <a className="ti-button ti-button--secondary" href={ownerLengthLink} target="_blank" rel="noreferrer">{`פתיחת עמוד ${ownerLength.page} במקור`}</a>
+    </Feedback>}
     {!readingCurrent&&<Feedback tone="info">מוצגת גרסת הקריאה שאליה מפנה הציטוט. הקריאה העדכנית של המסמך נשמרה בנפרד.</Feedback>}
     <div className="ti-source-states"><StatusChip tone="neutral">הקובץ נשמר</StatusChip>{document.ai_status === 'VALIDATED' && <StatusChip tone="success">אושר ידנית</StatusChip>}<StatusChip tone={readiness.extractionComplete ? 'info' : 'warning'}>{readiness.extractionComplete ? brandingUnits.length?'תוכן המסמך נקרא':'הטקסט נקרא' : 'הקריאה לא הושלמה'}</StatusChip><StatusChip tone={aiIncomplete ? 'warning' : 'neutral'}>{aiIncomplete ? 'ניתוח AI לא הושלם' : analysisComplete ? 'ניתוח הושלם' : 'השלמת ניתוח נבדקת בנפרד'}</StatusChip></div>
     {brandingUnits.length>0&&<p className="ti-meta" data-source-branding="recognized">סמלילים וסימני מיתוג זוהו חזותית; אינם הוראות או תנאים בפרויקט.</p>}
