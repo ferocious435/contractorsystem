@@ -16,10 +16,25 @@ function problemLabel(reason:string):string {
     if(reason.startsWith('Fragment '))return 'הבדיקה המוגדלת טרם אישרה את כל התוכן הנדרש.';
     return reason;
 }
+function verifiedFollowingLine(proof:FragmentProof):string|undefined {
+    const address=proof.target.address;
+    if(address.kind!=='line'||typeof proof.value!=='string'||proof.readings?.length!==2)return;
+    const next=proof.target.anchors.find(anchor=>anchor.address.kind==='line'&&anchor.address.line===address.line+1);
+    if(typeof next?.value!=='string'||!next.value.trim())return;
+    const bothAgree=proof.readings.every(reading=>{
+        if(reading.targetId!==proof.target.id||reading.uncertainties.length)return false;
+        const current=reading.blocks.findIndex(block=>block.id===proof.target.id&&block.value===proof.value);
+        const following=reading.blocks[current+1];
+        return current>=0&&following?.id===next.id&&following.value===next.value;
+    });
+    if(bothAgree)return next.value;
+}
 function ConfirmedFragment({proof,url}:{proof:FragmentProof;url:string}) {
     const [open,setOpen]=useState(false),[failed,setFailed]=useState(false);
     const positioned=proof.positioned;
     const line=proof.correction?.match??positioned?.match;
+    const followingLine=verifiedFollowingLine(proof);
+    const text=Array.isArray(proof.value)?proof.value.join(' | '):proof.value;
     const excerpt=(raw:string)=>{
         try{
             const observation:FragmentResponse=JSON.parse(raw);
@@ -34,7 +49,7 @@ function ConfirmedFragment({proof,url}:{proof:FragmentProof;url:string}) {
     }
     return <li>
         <p>{addressLabel(proof.target.address)} — הקריאה אומתה</p>
-        <pre className="ti-copy ti-preserve-lines" dir="auto">{Array.isArray(proof.value)?proof.value.join(' | '):proof.value}</pre>
+        <pre className="ti-copy ti-preserve-lines" dir="auto">{followingLine?`${text}\n${followingLine}`:text}</pre>
         <Button onClick={()=>setOpen(value=>!value)} aria-expanded={open}>{open?'סגירת האזור המוגדל':'פתיחת האזור המוגדל'}</Button>
         {open&&(failed?<Feedback tone="warning">לא ניתן לפתוח את האזור המאומת. קובץ המקור נשאר זמין; הקריאה לא הופעלה שוב.</Feedback>:
             // Private source pixels are served only after authorization and proof validation.

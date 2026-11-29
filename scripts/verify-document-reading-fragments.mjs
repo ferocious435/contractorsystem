@@ -161,6 +161,30 @@ test('a_fragment_link_contains_only_the_saved_identity_and_no_coordinates',async
  assert.equal(url.pathname,'/api/documents/reading/fragment');assert.deepEqual([...url.searchParams.keys()].sort(),['documentId','projectId','sourceHash','targetId','textHash','unitId']);
 });
 
+test('a verified text fragment shows the following physical line only when both readings agree',async()=>{
+ const f=await fixture(),unit=await composed(f),proof=unit.composition.proofs[0];
+ unit.complete=false;
+ const first='The approved installation uses',last='microtunnelling.';
+ const previous={id:'line:12',address:{kind:'line',line:12},value:'Thank you for contacting us.'};
+ const next={id:'line:14',address:{kind:'line',line:14},value:last};
+ proof.target={...proof.target,id:'fragment:line:13',address:{kind:'line',line:13},anchors:[previous,next]};
+ proof.value=first;
+ const reading={targetId:proof.target.id,blocks:[{id:previous.id,value:previous.value},{id:proof.target.id,value:first},{id:next.id,value:last}],uncertainties:[]};
+ proof.readings=[reading,structuredClone(reading)];
+ proof.raw=proof.readings.map(value=>JSON.stringify(value));
+ const render=()=>renderToStaticMarkup(React.createElement(fragmentView.DocumentReadingFragments,{
+  documentId:f.scope.documentId,projectId:f.scope.projectId,sourceHash:f.scope.sourceHash,textHash:unit.textHash,units:[unit],
+ }));
+ const excerpt=html=>html.split('<details>',1)[0];
+ assert.match(excerpt(render()),/The approved installation uses\nmicrotunnelling\./u);
+ assert.match(render(),/הקריאה של חלק זה עדיין לא הושלמה/u);
+ proof.readings[1].blocks[2].value='a different method.';
+ assert.doesNotMatch(excerpt(render()),/microtunnelling/u);
+ proof.readings[1]=structuredClone(reading);
+ next.address.line=17;
+ assert.doesNotMatch(excerpt(render()),/microtunnelling/u);
+});
+
 test('positioned_row_shows_the_two_observed_excerpts_and_the_printed_original',async()=>{
  const f=await fixture(),unit=await composed(f),proof=unit.composition.proofs[0];
  const line='וכך נפתר נושא הניקוז.';
