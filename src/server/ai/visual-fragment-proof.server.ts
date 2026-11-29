@@ -34,10 +34,29 @@ function response(value:unknown,target:FragmentTarget):FragmentResponse|null {
             if(!record(previous))return null;const a=expected.find(e=>e.id===previous.id)!.address,c=block.address;
             if(a.kind==='line'&&c.kind==='line'&&a.line>=c.line||a.kind==='table-row'&&c.kind==='table-row'&&a.table===c.table&&a.row>=c.row)return null;
         }
-        const anchor=target.anchors.find(a=>a.id===b.id);
-        if(anchor&&!fragmentValuesEqual(b.value as FragmentValue,anchor.value))return null;
     }
-    return value as unknown as FragmentResponse;
+    const parsed=value as unknown as FragmentResponse;
+    const blocks=new Map(parsed.blocks.map(block=>[block.id,block.value]));
+    const exact=(anchor:FragmentTarget['anchors'][number])=>fragmentValuesEqual(blocks.get(anchor.id)!,anchor.value);
+    if(target.anchors.every(exact))return parsed;
+    if(target.address.kind!=='table-row')return null;
+
+    const table=target.address.table,row=blocks.get(target.id);
+    if(!Array.isArray(row)||row.length<2)return null;
+    let directionConfirmed=false;
+    for(const anchor of target.anchors){
+        if(anchor.address.kind==='line'){
+            if(!exact(anchor))return null;
+            continue;
+        }
+        const cells=blocks.get(anchor.id);
+        if(anchor.address.table!==table||!Array.isArray(cells)||cells.length!==row.length
+            ||!fragmentValuesEqual(cells.toReversed(),anchor.value))return null;
+        if(!exact(anchor))directionConfirmed=true;
+    }
+    if(!directionConfirmed)return null;
+    return {...parsed,blocks:parsed.blocks.map(block=>Array.isArray(block.value)
+        ?{...block,value:block.value.toReversed()}:block)};
 }
 const normalizedFragmentText=(text:string)=>normalizeReadingTypography(text).replace(/\s*\)\s*,/gu,'),');
 function preservesAgreedText(chosen:string,source:string[]):boolean {

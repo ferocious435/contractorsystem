@@ -13,8 +13,39 @@ import {createSourceFragmentRenderer} from '../src/server/documents/visual-fragm
 import {createVisualReadingCache,verifiedReadingUnit,readingUnitInputHash,unitReadingLiteral} from '../src/server/ai/visual-reading-cache.server.ts';
 import {assembleDocumentReading,createReadingPatch,resolveReadingVersion} from '../src/utils/document-reading-history.ts';
 import {planFragmentTargets} from '../src/utils/visual-fragment-contracts.ts';
-import {verifyFragmentProof,fragmentBaseHash} from '../src/server/ai/visual-fragment-proof.server.ts';
+import {attemptReadings,verifyFragmentProof,fragmentBaseHash} from '../src/server/ai/visual-fragment-proof.server.ts';
 import {assessVisualReading} from '../src/utils/visual-source-reading.ts';
+test('fragment pairs project a fully reversed table into the verified anchor order',()=>{
+ const address=row=>({kind:'table-row',table:0,row});
+ const header={id:'table:0:row:0',address:address(0),value:['Code','Description','Unit','Count','Price']};
+ const title={id:'line:0',address:{kind:'line',line:0},value:'Printed price list'};
+ const target={id:'fragment:table:0:row:1',address:address(1),anchors:[title,header]};
+ const row=['44.011.0150','Printed description','m','1','₪84'];
+ const witness=({head=header.value.toReversed(),cells=row.toReversed(),text=title.value,uncertainties=[]}={})=>JSON.stringify({
+  targetId:target.id,blocks:[{id:title.id,value:text},{id:header.id,value:head},{id:target.id,value:cells}],uncertainties,
+ });
+ const reverse=witness(),forward=witness({head:header.value,cells:row});
+ const pair=attemptReadings([reverse,forward],target);
+ assert.deepEqual(pair?.values,[row,row]);
+ assert.deepEqual(pair?.readings[0],JSON.parse(forward));
+ assert.deepEqual(JSON.parse(reverse).blocks[2].value,row.toReversed());
+ assert.deepEqual(attemptReadings([forward,forward],target)?.values,[row,row]);
+ for(const invalid of [
+  witness({head:['Price','Unit','Count','Description','Code']}),
+  witness({cells:row.slice(1).toReversed()}),
+  witness({text:'Different price list'}),
+  witness({uncertainties:['The end of the description is clipped']}),
+ ])assert.equal(attemptReadings([reverse,invalid],target),null);
+
+ const second={id:'table:0:row:2',address:address(2),value:['Other code','Other description','m','2','₪90']};
+ const mixed=JSON.parse(reverse);
+ mixed.blocks=[...mixed.blocks.slice(1),{id:second.id,value:second.value}];
+ assert.equal(attemptReadings([JSON.stringify(mixed),JSON.stringify(mixed)],{...target,anchors:[header,second]}),null);
+ const lineTarget={id:'fragment:line:1',address:{kind:'line',line:1},anchors:[title]};
+ const line=JSON.stringify({targetId:lineTarget.id,blocks:[{id:title.id,value:['Printed price list']},{id:lineTarget.id,value:'Target line'}],uncertainties:[]});
+ assert.equal(attemptReadings([line,line],lineTarget),null);
+});
+
 const hook=registerHooks({resolve(specifier,context,next){if(specifier==='@/utils/visual-source-manifest')return {url:'data:text/javascript,export async function buildVisualSourceManifest(){const manifest=structuredClone(globalThis.__fragmentManifest);globalThis.__fragmentBind?.(manifest);return manifest;}',shortCircuit:true};return next(specifier,context);}});
 const {stageDocumentReading}=await import('../src/server/ai/handlers/document-reading.ts');hook.deregister();
 async function temporary(action){const folder=await fs.mkdtemp(path.join(os.tmpdir(),'contractor-fragment-resume-')),previous=process.env.LOCALAPPDATA;process.env.LOCALAPPDATA=folder;try{return await action(path.join(folder,'ContractorSystem','ai-runtime'));}finally{delete globalThis.__fragmentManifest;delete globalThis.__fragmentBind;if(previous===undefined)delete process.env.LOCALAPPDATA;else process.env.LOCALAPPDATA=previous;assert.ok(path.resolve(folder).startsWith(path.resolve(os.tmpdir())+path.sep));await fs.rm(folder,{recursive:true,force:true});}}
