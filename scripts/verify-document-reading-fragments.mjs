@@ -19,6 +19,33 @@ const fragmentView=await import('../src/components/documents/DocumentReadingFrag
 const {DocumentSourceView}=await import('../src/components/documents/DocumentSourceView.tsx');
 const actions=await import('../src/components/documents/documentAiApi.ts');
 
+test('a PDF card joins a wrapped range only when both ranges are repeated in the same row',()=>{
+ const text=[
+  '2\tקטלוג\t12.345.6789',
+  '-240 / 200-240 פרטי מידה',
+  '280 ס"מ כולל עבודה',
+  'הכנת חומרים',
+  'מידת הרכבה 200-240',
+  'מידת הרכבה 240-280',
+  'יח\'\t3.00\t₪ 8.00',
+  '3\tקטלוג\t12.345.6790',
+  '-320 / 280-320 פרטי מידה',
+  '360 ס"מ כולל עבודה',
+  'מידת הרכבה 280-320',
+  'מידת הרכבה 320-361',
+  'יח\'\t2.00\t₪ 9.00',
+ ].join('\n');
+ const document=sourceDocument({title:'calculation.pdf',ocr_status:'REQUIRES_REVIEW'});
+ const render=props=>renderToStaticMarkup(React.createElement(DocumentSourceView,{document,fullText:text,...props}));
+ const html=render();
+ assert.match(html,/פרטי מידה 200-240 \/ 240-280 ס&quot;מ כולל עבודה/u);
+ assert.match(html,/-320 \/ 280-320 פרטי מידה\n360 ס&quot;מ/u);
+ assert.match(html,/-240 \/ 200-240 פרטי מידה\n280 ס&quot;מ/u);
+ assert.match(html,/שלמות קריאת המקור טרם אומתה/u);
+ assert.doesNotMatch(render({readingCurrent:false}),/200-240 \/ 240-280/u);
+ assert.doesNotMatch(render({document:{...document,title:'calculation.docx'}}),/200-240 \/ 240-280/u);
+});
+
 test('owner measurement links to the correct edition and leaves the page partially read',()=>{
  const projectId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',documentId='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',hash='a'.repeat(64);
  const row=sourceDocument({id:documentId,project_id:projectId,title:'drawing.pdf',content_hash:hash,

@@ -16,6 +16,7 @@ import type {RegistryUnit} from '@/utils/visual-source-reading';
 import type {VerifiedUnit} from '@/utils/visual-source-reading';
 import {DocumentReadingFragments} from './DocumentReadingFragments';
 import {OWNER_CONFIRMED_LENGTH, parseOwnerConfirmedLength} from '@/utils/document-owner-confirmed-length';
+import {formatPdfReadingForDisplay} from '@/utils/pdf-reading-display';
 
 function wordPartLabel(part: unknown) {
   return visualSourceLocationLabel({part:typeof part==='string'?part:undefined});
@@ -26,6 +27,11 @@ function imageReviewReason(reason: unknown) {
   if (reason === 'OCR_LOW_CONFIDENCE') return 'הטקסט בתמונה אינו ברור מספיק';
   if (reason === 'OCR_FAILED' || reason === 'OCR_NO_READABLE_BODY') return 'לא ניתן לקרוא את הטקסט בתמונה';
   return 'קריאת התמונה לא אומתה';
+}
+
+function readingText(value: string) {
+  const chunks = value.match(/[\s\S]{1,8000}(?:\n|$)|[\s\S]{1,8000}/g) || [];
+  return <pre>{chunks.map((text,index)=><span className="ti-source-text__chunk" dir="auto" key={index}>{text}</span>)}</pre>;
 }
 
 export function DocumentSourceView({ document, fullText, visualDescriptions, readingCurrent=true, previewUrl, previewKind, previewError, sourceUrl, sourceReadError, onRetryRead, retryingRead, onCompleteReading, completingReading, onPreview, canValidate, validating, validationDisabledReason, validationError, onValidate, selectedMsgPartId, onSelectMsgPart }: {
@@ -85,7 +91,7 @@ export function DocumentSourceView({ document, fullText, visualDescriptions, rea
   const marker = readiness.documentStatus === 'DRAFT' || readiness.documentStatus === 'FRAGMENT' ? readiness.documentStatus : undefined;
   const aiIncomplete = hasIncompleteAiAnalysis(document);
   const analysisComplete = document.ai_status === 'SCANNED' && readiness.extractionComplete && !aiIncomplete;
-  const textChunks = fullText?.match(/[\s\S]{1,8000}(?:\n|$)|[\s\S]{1,8000}/g) || [];
+  const displayText = pdf && readingCurrent && fullText ? formatPdfReadingForDisplay(fullText) : fullText;
   return <section className="ti-source-view" data-source-status={readiness.status} data-document-marker={marker} aria-label="מקור המסמך">
     <div className="ti-source-view__header"><FileText size={20} aria-hidden="true" /><h3 className="ti-section-title">מקור המסמך</h3></div>
     <p className="ti-source-name"><BidiText kind="file" value={document.title || 'מסמך ללא שם'} /></p>
@@ -128,7 +134,12 @@ export function DocumentSourceView({ document, fullText, visualDescriptions, rea
     {/* A source image is an original signed file; next/image cannot optimize private links. */}
     {/* eslint-disable-next-line @next/next/no-img-element */}
     {previewUrl && previewKind === 'image' && <img className="ti-source-image" src={previewUrl} alt={document.title || 'מסמך מקור'} />}
-    {sourceReadError ? <Feedback tone="warning"><p>{sourceReadError}</p>{onRetryRead && <Button onClick={onRetryRead} pending={retryingRead}>ניסיון נוסף</Button>}</Feedback> : fullText ? <details className="ti-source-text" open={fullText.length <= 32000}><summary>הטקסט המלא שנשמר</summary><pre>{textChunks.map((text,index)=><span className="ti-source-text__chunk" dir="auto" key={index}>{text}</span>)}</pre></details> : visualOnlyRead?<Feedback tone="info">התוכן החזותי נקרא ונשמר בתיאורים להלן. לא נמצא טקסט מילולי לתצוגה.</Feedback>:<Feedback>אין עדיין טקסט שמור לתצוגה. אפשר לפתוח את קובץ המקור; פתיחה אינה מפעילה ניתוח.</Feedback>}
+    {sourceReadError ? <Feedback tone="warning"><p>{sourceReadError}</p>{onRetryRead && <Button onClick={onRetryRead} pending={retryingRead}>ניסיון נוסף</Button>}</Feedback> : displayText ? <>
+      <details className="ti-source-text" open={displayText.length <= 32000}>
+        <summary>{displayText===fullText?'הטקסט המלא שנשמר':'הטקסט המלא בתצוגה קריאה'}</summary>{readingText(displayText)}
+      </details>
+      {fullText && displayText!==fullText && <details className="ti-source-text"><summary>הטקסט המקורי שנשמר</summary>{readingText(fullText)}</details>}
+    </> : visualOnlyRead?<Feedback tone="info">התוכן החזותי נקרא ונשמר בתיאורים להלן. לא נמצא טקסט מילולי לתצוגה.</Feedback>:<Feedback>אין עדיין טקסט שמור לתצוגה. אפשר לפתוח את קובץ המקור; פתיחה אינה מפעילה ניתוח.</Feedback>}
     {descriptions.length>0&&<section aria-label="תיאורי תרשימים ותוכן חזותי"><h4 className="ti-section-title">תיאורי תרשימים ותוכן חזותי</h4><p className="ti-meta">תיאור של מה שמופיע בתמונה; אינו ציטוט מילולי מהמסמך.</p>{descriptions.map((description,index)=><div key={index}><p className="ti-meta">{visualSourceLocationLabel(description.location||{})}</p><p className="ti-copy ti-preserve-lines" dir="auto">{description.text}</p></div>)}</section>}
     {transcripts.length>0&&<section aria-label="הטקסט שנקרא בתמונות"><h4 className="ti-section-title">הטקסט שנקרא בתמונות</h4>{transcripts.map(transcript=>{
       const unit=units.find(unit=>unit.id===transcript.unitId),locations=Array.isArray(unit?.locations)?unit.locations:[];
