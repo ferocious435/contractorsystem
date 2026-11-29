@@ -10,7 +10,8 @@ import {getDocumentStoragePath,getDocumentStorageBucket} from '@/utils/document-
 type Row=Record<string,unknown>&{id:string};
 type Reply={data:unknown;count:number;error:{message:string;code?:string}|null};
 type ProjectEffects={client:SupabaseClient;effects():Promise<VerifiedAiEffect[]>};
-const preparedClients=new WeakMap<SupabaseClient,{execution:AiExecutionContext;transaction:ProjectEffects}>();
+type SnapshotFilter={eq(key:string,value:string):SnapshotFilter};
+const preparedClients=new WeakMap<SupabaseClient,{execution:AiExecutionContext;transaction:ProjectEffects;documentId?:string}>();
 const fields:Record<string,{type:VerifiedAiEffect['type'];columns:string[]}>= {
     documents:{type:'DOCUMENT_ANALYSIS',columns:['parsed_json','ai_status','ocr_status','extracted_text','content_hash','extracted_text_hash','processed_at']},
     contradictions:{type:'SCAN_FINDING',columns:['title','description','strategy_advice','severity','status','source_execution_doc_id','target_contract_doc_id','related_contradiction_id','pricing_status','evidence_data','category','scan_signature']},
@@ -46,11 +47,14 @@ async function countedRows(client:SupabaseClient,table:string,configure:(query:u
 }
 /** Runs the existing validators against an isolated project snapshot. Only effects() can leave it,
  * and only the job store may commit those effects with the current lease and source revisions. */
-export async function createProjectEffectClient(database:SupabaseClient,execution:AiExecutionContext):Promise<ProjectEffects> {
+export async function createProjectEffectClient(database:SupabaseClient,execution:AiExecutionContext,documentId?:string):Promise<ProjectEffects> {
     if(!isAiExecutionContext(execution)||execution.signal.aborted)throw new BusinessAiError('AI_EXECUTION_REQUIRED',undefined,409);await execution.checkActive();
-    const parent=preparedClients.get(database);if(parent){if(parent.execution!==execution)throw new BusinessAiError('AI_ACCESS_DENIED',undefined,403);return parent.transaction;}
+    const parent=preparedClients.get(database);if(parent){if(parent.execution!==execution||parent.documentId!==documentId)throw new BusinessAiError('AI_ACCESS_DENIED',undefined,403);return parent.transaction;}
     const owned=await database.from('projects').select('*').eq('id',execution.projectId).eq('contractor_id',execution.ownerId).maybeSingle();if(owned.error||!owned.data)throw new BusinessAiError('AI_ACCESS_DENIED',undefined,403);
-    const tables=Object.keys(fields),loaded=await Promise.all(tables.map(table=>countedRows(database,table,query=>(query as unknown as {eq(key:string,value:string):unknown}).eq('project_id',execution.projectId))));
+    const tables=Object.keys(fields),loaded=await Promise.all(tables.map(table=>countedRows(database,table,query=>{
+        const projectRows=(query as SnapshotFilter).eq('project_id',execution.projectId);
+        return table==='documents'&&documentId!==undefined?projectRows.eq('id',documentId):projectRows;
+    })));
     const [references,prices,incorporations]=await Promise.all([
         countedRows(database,'reference_documents',query=>(query as unknown as {eq(key:string,value:string):unknown}).eq('contractor_id',execution.ownerId)),
         countedRows(database,'pricelists',query=>(query as unknown as {or(value:string):unknown}).or(`contractor_id.eq.${execution.ownerId},is_global.eq.true`)),
@@ -143,5 +147,5 @@ export async function createProjectEffectClient(database:SupabaseClient,executio
         }
         await execution.checkActive();return prepared;
     }
-    const transaction={client,effects};preparedClients.set(client,{execution,transaction});return transaction;
+    const transaction={client,effects};preparedClients.set(client,{execution,transaction,documentId});return transaction;
 }

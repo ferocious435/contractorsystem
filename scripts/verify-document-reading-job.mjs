@@ -22,7 +22,20 @@ async function run({validated=false,cancel=false,changedSource=false,unclear=fal
   const doc=rows.documents.find(d=>d.id===pricingIds.work);
   Object.assign(doc,{title:'source.'+source,content_hash:changedSource?'9'.repeat(64):digest(file),extracted_text:'Previous source text.',extracted_text_hash:digest('Previous source text.'),ai_status:validated?'VALIDATED':'PENDING',parsed_json:{owner_note:'keep',summary:'Manual summary',financial_data:{total_amount:123}}});
   const before=structuredClone(rows),inputs=[];let database=pricingReadClient(rows),prepared;
-  if(snapshotFailure){const from=database.from.bind(database);database.from=table=>{const query=from(table);if(table==='documents'){const then=query.then.bind(query);query.then=(resolve,reject)=>then(response=>snapshotFailure==='response-error'?{data:null,count:null,status:503,error:{code:'57014',message:'PRIVATE SOURCE CONTENT'}}:{...response,count:null,status:200}).then(resolve,reject);}return query;};}
+  if(snapshotFailure){
+   const from=database.from.bind(database);
+   database.from=table=>{
+    const query=from(table);
+    if(table!=='documents')return query;
+    const then=query.then.bind(query);
+    query.then=(resolve,reject)=>then(response=>{
+     if(snapshotFailure==='wide-query'&&response.count<=1)return response;
+     if(snapshotFailure==='coverage')return {...response,count:null,status:200};
+     return {data:null,count:null,status:503,error:{code:'57014',message:'PRIVATE SOURCE CONTENT'}};
+    }).then(resolve,reject);
+    return query;
+   };
+  }
   const fx=queueFixture({onGenerate:async input=>{
    if(cancel){const current=[...fx.rows.values()][0];await fx.store.cancel(ownerId,current.id,current.revision);}
    inputs.push(input);
@@ -57,6 +70,15 @@ test('validated_document_can_be_read_without_changing_manual_fields',async()=>{
  for(const key of ['owner_note','summary','financial_data'])assert.deepEqual(doc.parsed_json[key],before.parsed_json[key]);
  assert.match(doc.extracted_text,/Before source image[\s\S]*יש להשאיר[\s\S]*After source image/);
  assert.equal(doc.parsed_json.source_reading.version,'visual-source-reading-v2');assert.equal(result.modelTurns,1);
+});
+test('reading one document succeeds when fetching all project documents times out',async()=>{
+ const result=await run({snapshotFailure:'wide-query'});
+ assert.equal(result.job.state,'SUCCEEDED',JSON.stringify(result.job.error));
+ assert.equal(result.job.result.readingSaved,true);
+ assert.equal(result.prepared.effects.length,1);
+ assert.equal(result.prepared.effects[0].targetId,pricingIds.work);
+ assert.deepEqual(result.rows.documents.find(row=>row.id===pricingIds.contract),
+  result.before.documents.find(row=>row.id===pricingIds.contract));
 });
 test('cancel_or_source_revision_change_commits_nothing',async()=>{
  for(const options of [{cancel:true},{changedSource:true}]){const result=await run(options);assert.ok(['CANCELLED','FAILED'].includes(result.job.state));assert.equal(result.job.result,null);assert.deepEqual(result.rows,result.before);assert.equal(result.prepared?.effects.length??0,0);if(options.changedSource){assert.equal(result.job.error.code,'AI_SOURCE_CHANGED');assert.equal(result.modelTurns,0);}}

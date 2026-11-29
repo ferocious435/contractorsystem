@@ -56,9 +56,11 @@ export function validateDocumentAnalysis(raw:string,savedReading:SavedReading):J
 type Options={database?:()=>SupabaseClient;download?:typeof downloadDocumentBuffer;prepare?:typeof prepareDocumentAnalysisInput;runtimeDir?:string;models?:()=>Promise<unknown>};
 export function createDocumentHandler({database=createAdminClient,download=downloadDocumentBuffer,prepare=prepareDocumentAnalysisInput,runtimeDir=getRuntimeDirectory(),models=()=>getCodexClient().request('model/list',{includeHidden:false,limit:100})}:Options={}):AiJobHandler{return {
     validate(raw){if(!record(raw)||Object.keys(raw).some(key=>!['documentId','operation'].includes(key))||!validUuid(raw.documentId)||raw.operation!==undefined&&!['analyze','read_source'].includes(String(raw.operation)))throw new BusinessAiError('AI_INPUT_INVALID',undefined,400);return {documentId:raw.documentId,...(raw.operation!==undefined?{operation:raw.operation as string}:{})};},
-    async execute(payload,execution):Promise<PreparedAiResult>{const transaction=await createProjectEffectClient(database(),execution),client=transaction.client;
-        const found=await client.from('documents').select('*').eq('id',payload.documentId).eq('project_id',execution.projectId).maybeSingle();if(found.error||!found.data)throw new BusinessAiError('AI_SOURCE_UNVERIFIED');let document=found.data as OwnedSourceDocument;
+    async execute(payload,execution):Promise<PreparedAiResult>{
         const operation=payload.operation??'analyze';
+        const documentId=String(payload.documentId);
+        const transaction=await createProjectEffectClient(database(),execution,operation==='read_source'?documentId:undefined),client=transaction.client;
+        const found=await client.from('documents').select('*').eq('id',payload.documentId).eq('project_id',execution.projectId).maybeSingle();if(found.error||!found.data)throw new BusinessAiError('AI_SOURCE_UNVERIFIED');let document=found.data as OwnedSourceDocument;
         if(document.ai_status==='VALIDATED'&&operation!=='read_source')return {result:{success:false,partial:true,alreadyValidated:true,documentId:document.id,ai_status:'VALIDATED',message:'הנתונים אושרו ידנית ונשמרו. לא בוצע ניתוח חוזר.'},effects:[]};
         const file=await download(client,document);
         if(document.content_hash&&document.content_hash!==digest(file))throw new BusinessAiError('AI_SOURCE_CHANGED',undefined,409);
