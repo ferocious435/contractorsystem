@@ -1,16 +1,17 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { archiveName, catalogArchiveGroups, deleteArchivedTarget, measureArchiveTargets, nativeArchiveOperation,
-  openBackupFile, publishEvidenceArchive, readGuardedRecords, verifyArchive } from './archive.mjs';
+  openBackupFile, openGuardedBackupFile, publishEvidenceArchive, readGuardedRecords, verifyArchive } from './archive.mjs';
 import { inheritedMaintenanceLease, probePaths, requireHeldLease, requirePlainPath, resolveMaintenanceHome,
   withLifecycleLock, withReservationGate } from './guard.mjs';
 import { guardedJson, writeRecords } from './lifecycle.mjs';
 import { absolutePath, maintenancePolicy, pathInMaintenanceHome, pathKey, refusal, relativeWithin } from './policy.mjs';
 import { resolveVerifiedRelease } from './release.mjs';
 import { runLifecycle } from './storage.mjs';
-import { backupHash, canonical, captureBackupSnapshot, parsePageSize, publicTables, snapshotFingerprint } from '../local-system-backup.mjs';
-import { maintainAvailableRestore } from '../local-system-restore.mjs';
+import { backupHash, canonical, captureBackupSnapshot, initialStorageTraffic, parsePageSize, publicTables,
+  snapshotFingerprint, strongStorageETag } from '../local-system-backup.mjs';
+import { maintainAvailableRestore, resolveBackupInput } from '../local-system-restore.mjs';
 
 const validHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const validId = value => typeof value === 'string' && /^point-[a-f0-9-]{36}$/.test(value);
@@ -27,6 +28,32 @@ export function restoreDue({now=new Date().toISOString(),lastVerified,schemaHash
 const iso = value => { const date = new Date(value); if (!Number.isFinite(+date)) throw refusal('Invalid backup date'); return date.toISOString(); };
 const localDay = value => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso(value)));
 const when = value => typeof value === 'string' ? value : value?.at;
+
+export function fullStorageVerificationDue({ now = new Date().toISOString(), reason = 'routine', lastFull } = {}) {
+  const last = Date.parse(when(lastFull));
+  if (reason !== 'routine' || !Number.isFinite(last) || last > Date.parse(now)) return true;
+  const midnight = value => Date.parse(localDay(value) + 'T00:00:00Z');
+  return midnight(now) - midnight(last) >= 7 * 86400000;
+}
+
+const objectKey = ({ bucket, key }) => canonical([bucket, key]);
+const validSourceProject = value => typeof value === 'string' && /^[a-z0-9-]{1,64}$/.test(value);
+function storageObjectVersions(manifest) {
+  const metadata = manifest.storageVersions;
+  if (metadata === undefined) return null;
+  if (!validSourceProject(metadata?.project) || !Array.isArray(metadata.objects) ||
+      metadata.objects.length !== manifest.objects.length) throw refusal('Invalid backup Storage version coverage');
+  const versions = new Map();
+  for (const row of metadata.objects) {
+    if (typeof row?.bucket !== 'string' || typeof row.key !== 'string' ||
+        row.version !== null && (typeof row.version !== 'string' || !row.version.trim()) ||
+        row.etag != null && (row.version === null || !strongStorageETag(row.etag)) ||
+        versions.has(objectKey(row))) throw refusal('Invalid backup Storage version');
+    versions.set(objectKey(row), { version: row.version, etag: row.etag ?? null });
+  }
+  if (manifest.objects.some(row => !versions.has(objectKey(row)))) throw refusal('Invalid backup Storage version coverage');
+  return versions;
+}
 
 export function backupDue({ now = new Date().toISOString(), lastAttempt, lastComplete, reason = 'routine', schemaHash } = {}) {
   if (!reasons.has(reason)) throw refusal('Invalid backup reason');
@@ -84,6 +111,7 @@ export async function verifyBackupBytes(input) {
   const { bytes: manifestBytes, value: manifest } = await smallJson(path.join(directory, 'manifest.json'));
   if (manifest.version !== 2 || !Array.isArray(manifest.errors) || manifest.errors.length ||
       !Array.isArray(manifest.tables) || !Array.isArray(manifest.objects) || !Array.isArray(manifest.buckets)) throw refusal('The backup is incomplete or unsupported');
+  storageObjectVersions(manifest);
   const { bytes: schemaBytes, value: schema } = await smallJson(path.join(directory, 'schema.json'));
   if (backupHash(schemaBytes) !== manifest.schemaSha256) throw refusal('Schema bytes differ');
   const expectedTables = publicTables(schema);
@@ -198,9 +226,21 @@ async function verifiedClient({ home, releaseId, schemaPath, envPath }) {
   const envBytes = (await readGuardedRecords([path.resolve(config)])).get(path.resolve(config));
   if (!envBytes) throw refusal('Backup configuration is missing');
   const env = { ...process.env, ...parse(envBytes) };
+  const url = new URL(env.NEXT_PUBLIC_SUPABASE_URL);
+  let observeDownload;
   const client = createClient(env.NEXT_PUBLIC_SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
     auth: { persistSession: false, autoRefreshToken: false },
-    global: { fetch: (url, options) => fetch(url, { ...options, signal: AbortSignal.timeout(90000) }) },
+    global: { async fetch(input, options) {
+      const request = new URL(input instanceof Request ? input.url : input);
+      const storage = request.origin === url.origin && request.pathname.startsWith('/storage/v1/');
+      const method = options?.method ?? (input instanceof Request ? input.method : 'GET');
+      const response = await fetch(input, { ...options, ...(storage ? { cache: 'no-store' } : {}),
+        signal: AbortSignal.timeout(90000) });
+      if (storage && method === 'GET' && observeDownload && response.url && new URL(response.url).origin === url.origin) {
+        observeDownload(response.headers.get('etag'));
+      }
+      return response;
+    } },
   });
   const source = path.resolve(schemaPath ?? path.join(binding.release.root, 'ops', 'backup-schema.json'));
   const bytes = (await readGuardedRecords([source])).get(source);
@@ -209,7 +249,13 @@ async function verifiedClient({ home, releaseId, schemaPath, envPath }) {
     file.path.replaceAll('\\', '/') === 'ops/backup-schema.json' && file.sha256 === backupHash(bytes))) {
     throw refusal('The default backup schema differs from the verified release');
   }
-  return { client, schemaBytes: bytes, provenance: { releaseId: binding.release.id, schemaSource: source, schemaSha256: backupHash(bytes) } };
+  const sourceProject = url.protocol === 'https:' ? /^([a-z0-9-]+)\.supabase\.co$/.exec(url.hostname)?.[1] : undefined;
+  return { client, schemaBytes: bytes, sourceProject, watchDownloadETag() {
+    let etag;
+    observeDownload = value => { etag = value; };
+    return () => { observeDownload = undefined; return etag; };
+  },
+    provenance: { releaseId: binding.release.id, schemaSource: source, schemaSha256: backupHash(bytes) } };
 }
 
 async function freshBudget(home, bytes, getFreeBytes) {
@@ -230,6 +276,125 @@ async function materializationSink(directory, expected, getFreeBytes, { existing
       if (written > limits.get(file)) throw refusal('Backup grew beyond the admitted snapshot');
       await freshBudget(directory, bytes.length, getFreeBytes); await output.write(bytes); },
     close: () => { progress({ phase: 'file-flush' }); return output.close(); }, abort: () => output.abort() };
+  };
+}
+
+async function localObject(directory, expected, request, staged = false) {
+  if (!expected || expected.version !== request.version || expected.etag !== request.etag || expected.id !== request.id ||
+      expected.size !== request.size || expected.file !== request.file) return null;
+  const file = path.join(directory, archiveName(expected.file));
+  try {
+    return { ...await openGuardedBackupFile(file, expected.sha256), sha256: expected.sha256, staged };
+  } catch { return null; }
+}
+
+const storageScratchRoot = home => path.join(home, 'maintenance-state', 'restore-scratch');
+const storageStagePath = home => path.join(storageScratchRoot(home), 'restore-00000000-0000-4000-8000-000000000001');
+async function updateStorageScratch(home, lease, index, changes) {
+  const before = index.storageStage;
+  const detail = { ...before, ...changes };
+  delete detail.version;
+  for (const key of Object.keys(detail)) if (detail[key] === undefined) delete detail[key];
+  if (Object.keys(detail).length) index.storageStage = { version: 1, ...detail };
+  else delete index.storageStage;
+  try { await saveIndex(home, lease, index); }
+  catch (error) {
+    if (before) index.storageStage = before;
+    else delete index.storageStage;
+    throw error;
+  }
+}
+async function removeStorageStage(home, stage) {
+  if (stage?.version !== 1 || stage.directory !== storageStagePath(home) ||
+      typeof stage.identity !== 'string' || !Array.isArray(stage.entries)) throw refusal('Storage staging ownership is unknown');
+  const removed = await nativeArchiveOperation('restore-scratch-delete', { target: stage.directory,
+    destination: storageScratchRoot(home), targetIdentity: stage.identity, ownedEntries: stage.entries }, async () => true);
+  if (removed.status !== 'completed') throw refusal('Owned backup staging cleanup failed');
+}
+async function recoverStorageScratch(home, index, updateScratch) {
+  let record = index.storageStage;
+  const directory = storageStagePath(home);
+  if (record && record.version !== 1) return false;
+  if (record?.extractionPending) {
+    const extraction = record.extractionPending;
+    if (typeof extraction !== 'string' || extraction === directory || path.dirname(extraction) !== storageScratchRoot(home) ||
+        !/^restore-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(path.basename(extraction)) ||
+        (await probePaths([extraction]))[0] !== 'missing') return false;
+    await updateScratch({ extractionPending: undefined });
+    record = index.storageStage;
+  }
+  if (record && record.directory !== directory) return false;
+  const [state] = await probePaths([directory]);
+  if (state !== 'missing') {
+    if (state !== 'plain' || !record) return false;
+    try { await removeStorageStage(home, record); }
+    catch { return false; }
+  }
+  if (record) await updateScratch({ directory: undefined, identity: undefined, entries: undefined });
+  return true;
+}
+async function openStorageStage(home, updateScratch, admitBytes, getFreeBytes) {
+  const root = storageScratchRoot(home), directory = storageStagePath(home);
+  await updateScratch({ directory });
+  await nativeArchiveOperation('ensure-directories', { records: [root] });
+  const { identity } = await nativeArchiveOperation('restore-scratch-create', { target: directory, destination: root });
+  const entries = [{ path: 'artifact', directory: true, size: 0, sha256: null }];
+  const objects = new Map();
+  let admitted = 0;
+  const persist = () => updateScratch({ directory, identity, entries: [...entries] });
+  try {
+    await persist();
+    await nativeArchiveOperation('restore-scratch-objects', { target: directory, targetIdentity: identity });
+    entries.push({ path: 'artifact/objects', directory: true, size: 0, sha256: null });
+    await persist();
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+  async function dispose() {
+    await removeStorageStage(home, { version: 1, directory, identity, entries });
+    await updateScratch({ directory: undefined, identity: undefined, entries: undefined });
+  }
+  return {
+    read: request => localObject(directory, objects.get(objectKey(request)), request, true),
+    dispose,
+    async write(request) {
+      const { file, size } = request;
+      admitted += size;
+      await admitBytes(admitted);
+      await freshBudget(home, size, getFreeBytes);
+      const output = await openBackupFile({ directory, file, maximumBytes: size, directoryIdentity: identity });
+      const digest = createHash('sha256');
+      let written = 0;
+      async function admitPartial() {
+        const [row] = await nativeArchiveOperation('backup-files', { records: [path.join(directory, file)] });
+        const sha256 = digest.digest('hex');
+        if (row?.size !== written || row.sha256 !== sha256) throw refusal('Interrupted Storage staging bytes cannot be attributed');
+        entries.push({ path: 'artifact/' + file, directory: false, size: written, sha256 });
+        await persist();
+      }
+      return {
+        async write(bytes) {
+          await freshBudget(home, bytes.length, getFreeBytes);
+          await output.write(bytes);
+          digest.update(bytes);
+          written += bytes.length;
+        },
+        async close() {
+          try { await output.close(); }
+          catch (error) {
+            try { await admitPartial(); }
+            catch (cleanup) { (error.cleanupFailures ??= []).push({ operation: 'cleanup', code: cleanup.code ?? 'FAILED' }); }
+            throw error;
+          }
+          const sha256 = digest.digest('hex');
+          entries.push({ path: 'artifact/' + file, directory: false, size, sha256 });
+          await persist();
+          objects.set(objectKey(request), { ...request, sha256 });
+        },
+        async abort() { await output.abort(); await admitPartial(); },
+      };
+    },
   };
 }
 
@@ -344,14 +509,15 @@ function safeFailure(error, progress) {
 }
 
 export async function maintainBackups({ home, lease, reason = 'routine', now = new Date().toISOString(),
-  releaseId, pageSize, schemaPath, envPath, destination, reuse, resume, preserveIncomplete: preserveId, client, schemaBytes, getFreeBytes } = {}) {
+  releaseId, pageSize, schemaPath, envPath, destination, reuse, resume, preserveIncomplete: preserveId, client, schemaBytes,
+  sourceProject, watchDownloadETag, getFreeBytes } = {}) {
   if (!reasons.has(reason)) throw refusal('Invalid backup reason');
   pageSize = parsePageSize(pageSize); now = iso(now);
   home = await requireHeldLease(home, lease);
   if (resume && !validId(resume) || preserveId && !validId(preserveId) || resume && preserveId || (resume || preserveId) && destination) throw refusal('Invalid incomplete backup options');
   const options = { home, lease, event: 'backup', task: 'data-backup', cleanup: false, ...(getFreeBytes ? { getFreeBytes } : {}) };
   const reservation = await runLifecycle('backup', options);
-  let passed = false, index, receipt, point, primaryFailure;
+  let passed = false, index, receipt, point, primaryFailure, stage, previousInput, closePreviousInput;
   const progressState = { phase: 'admission', completedFiles: 0, completedBytes: 0 };
   const progress = value => Object.assign(progressState, value);
   try {
@@ -376,10 +542,101 @@ export async function maintainBackups({ home, lease, reason = 'routine', now = n
       point.recovery = { ...point.recovery, attempts: (point.recovery?.attempts ?? 0) + 1, at: now, status: 'checking' };
       await saveIndex(home, lease, index);
     }
-    const binding = client && schemaBytes ? { client, schemaBytes, provenance: { synthetic: true } }
+    const binding = client && schemaBytes ? { client, schemaBytes, sourceProject, watchDownloadETag, provenance: { synthetic: true } }
       : await verifiedClient({ home, releaseId, schemaPath, envPath });
+    const previous = index.points.find(p => p.id === index.lastComplete?.id);
+    let project = candidate
+      ? candidate.storageProject
+      : process.env.CONTRACTORSYSTEM_BACKUP_FRESH_STORAGE === '1' ? undefined : binding.sourceProject;
+    if (project && (!validSourceProject(project) || project !== binding.sourceProject)) {
+      throw refusal('The backup Storage project differs from the admitted source');
+    }
+    const updateScratch = changes => updateStorageScratch(home, lease, index, changes);
+    let scratchAvailable = project && await recoverStorageScratch(home, index, updateScratch);
+    if (project && !scratchAvailable) receipt.protected.push('storage-scratch-unresolved-full-read');
+    closePreviousInput = async () => {
+      if (!previousInput) return;
+      await previousInput.dispose();
+      previousInput = null;
+      if (index.storageStage?.extractionPending) await updateScratch({ extractionPending: undefined });
+    };
+    const schemaHash = backupHash(binding.schemaBytes);
+    const lastFull = index.lastFullStorage;
+    const fullPoint = index.points.find(p => p.id === lastFull?.id);
+    const confirmedFull = fullPoint?.complete && !fullPoint.archiveUnavailable && !fullPoint.archiveRemoved &&
+      fullPoint.storageProject === project && lastFull.project === project && lastFull.schemaHash === schemaHash &&
+      fullPoint.schemaHash === schemaHash && fullPoint.contentFingerprint === lastFull.contentFingerprint;
+    const reserve = expectedAdditionalBytes =>
+      runLifecycle('backup', { ...options, phase: 'resize', reservation, expectedAdditionalBytes });
+    let previousCheck, previousObjects = new Map(), stagedBudget = 0;
+    if (!candidate && scratchAvailable && previous?.complete && previous.storageProject === project &&
+        !previous.archiveUnavailable && !previous.archiveRemoved) {
+      try {
+        previousCheck = await verifyPoint(home, previous);
+        if (previous.archive && previousCheck.metadataSha256 !== previous.archive.metadataSha256) previousCheck = null;
+      }
+      catch { /* An invalid previous point cannot supply local bytes. */ }
+    }
+    if (!candidate && scratchAvailable && previousCheck?.manifest.storageVersions?.project === project &&
+        !fullStorageVerificationDue({ now, reason, lastFull: confirmedFull ? lastFull : null })) {
+      if (previous.archive) {
+        const extractedBytes = previousCheck.entries.reduce((sum, row) => sum + row.size, 0);
+        const scratchRoot = storageScratchRoot(home), scratchName = 'restore-' + randomUUID();
+        const extraction = path.join(scratchRoot, scratchName);
+        try {
+          await reserve(extractedBytes);
+          await freshBudget(home, extractedBytes, getFreeBytes);
+          await updateScratch({ extractionPending: extraction });
+          previousInput = await resolveBackupInput(previous.archive.path, { scratchRoot, scratchName });
+          const actual = previousInput.archiveReceipt;
+          if (!actual || actual.sha256 !== previousCheck.sha256 || actual.metadataSha256 !== previousCheck.metadataSha256 ||
+              actual.contentFingerprint !== previousCheck.contentFingerprint ||
+              pathKey(previousInput.directory) !== pathKey(path.join(extraction, 'input', 'artifact'))) {
+            throw refusal('Storage source archive changed during extraction');
+          }
+        } catch {
+          await closePreviousInput();
+          if (index.storageStage?.extractionPending) {
+            scratchAvailable = await recoverStorageScratch(home, index, updateScratch);
+            if (!scratchAvailable) receipt.protected.push('storage-scratch-unresolved-full-read');
+          }
+          previousCheck = null;
+        }
+      } else previousInput = await resolveBackupInput(previous.directory);
+      if (previousInput) {
+        const versions = storageObjectVersions(previousCheck.manifest);
+        previousObjects = new Map(previousCheck.manifest.objects.map(row =>
+          [objectKey(row), { ...row, id: row.metadata.id, ...versions.get(objectKey(row)) }]));
+      }
+    }
+    // A new point can use the original format while unknown scratch stays protected.
+    // An admitted point must still match the exact fingerprint it started with.
+    if (!scratchAvailable && !candidate) project = undefined;
+    binding.sourceProject = project;
+    const readPrevious = request => previousInput ? localObject(previousInput.directory, previousObjects.get(objectKey(request)), request) : null;
+    const stageVerifiedObject = scratchAvailable ? async request => {
+      stage ??= await openStorageStage(home, updateScratch, async added => {
+        if (added <= stagedBudget) return;
+        stagedBudget = Math.max(16 * 1024 ** 2, added, stagedBudget * 2);
+        await reserve(stagedBudget);
+      }, getFreeBytes);
+      return stage.write(request);
+    } : undefined;
+    const closeStorageInputs = async () => {
+      if (stage) { await stage.dispose(); stage = null; }
+      await closePreviousInput();
+    };
+    receipt.storage = initialStorageTraffic();
+    const fullReadKeys = new Set();
     progress({ phase: 'source-read' });
-    const first = await captureBackupSnapshot({ ...binding, pageSize, now: candidate?.at ?? now, progress });
+    const first = await captureBackupSnapshot({ ...binding, pageSize, now: candidate?.at ?? now, progress,
+      readVerifiedObject: readPrevious, stageVerifiedObject, fullReadKeys, storage: receipt.storage });
+    const firstWasFull = receipt.storage.localPointReads === 0;
+    const recordFullStorage = confirmed => {
+      if (project && firstWasFull) index.lastFullStorage = {
+        id: confirmed.id, at: now, project, schemaHash, contentFingerprint: confirmed.contentFingerprint,
+      };
+    };
     let continuation;
     if (candidate) {
       progress({ phase: 'existing-files-verify' });
@@ -394,31 +651,54 @@ export async function maintainBackups({ home, lease, reason = 'routine', now = n
       point.directoryIdentity = continuation.identity;
       await saveIndex(home, lease, index);
     }
-    const previous = index.points.find(p => p.id === index.lastComplete?.id);
-    if (!candidate && previous?.complete && !previous.archiveUnavailable && previous.contentFingerprint === first.contentFingerprint) {
-      const previousCheck = await verifyPoint(home, previous);
+    const matchingPrevious = !candidate && previous?.complete && !previous.archiveUnavailable &&
+      previous.contentFingerprint === first.contentFingerprint;
+    if (matchingPrevious && !project) previousCheck = await verifyPoint(home, previous);
+    if (matchingPrevious && previousCheck) {
+      await closeStorageInputs();
       if (!previous.archive) {
         const forecast = Math.ceil(first.bytes * 1.1) + 16 * 1024 ** 2;
         await runLifecycle('backup', { ...options, phase: 'resize', reservation, expectedAdditionalBytes: forecast });
         await freshBudget(home, forecast, getFreeBytes);
         await compressPoint(home, lease, index, previous, previousCheck, receipt, progress);
       }
+      if (project) {
+        await first.verifyTablesSource();
+        const aliasSource = await verifyPoint(home, previous);
+        if (previous.archive && aliasSource.metadataSha256 !== previous.archive.metadataSha256) {
+          throw refusal('Backup archive sidecar changed before reuse');
+        }
+        await first.verifyStorageSource();
+      }
+      const old = { lastAttempt: index.lastAttempt, lastComplete: index.lastComplete, lastFullStorage: index.lastFullStorage,
+        verifiedAt: previous.verifiedAt };
       previous.aliases.push({ name: destination ? path.basename(destination) : 'unchanged-' + now, at: now,
         reason, provenance: binding.provenance, contentFingerprint: first.contentFingerprint,
         schemaHash: first.manifest.schemaSha256, format, verifiedReference: previous.id });
       index.lastAttempt = { at: now, reason, passed: true, reused: previous.id };
       index.lastComplete = { id: previous.id, at: now, schemaHash: first.manifest.schemaSha256 };
-      receipt.reused.push(previous.id);
+      recordFullStorage(previous);
       previous.verifiedAt = now;
+      try { await saveIndex(home, lease, index); }
+      catch (error) {
+        previous.aliases.pop();
+        previous.verifiedAt = old.verifiedAt;
+        index.lastAttempt = old.lastAttempt; index.lastComplete = old.lastComplete;
+        if (old.lastFullStorage) index.lastFullStorage = old.lastFullStorage;
+        else delete index.lastFullStorage;
+        throw error;
+      }
+      receipt.reused.push(previous.id);
     } else {
       const id = candidate?.id ?? 'point-' + randomUUID();
       const directory = candidate?.directory ?? (destination ? pathInMaintenanceHome(home, path.resolve(destination)) : path.join(home, 'backups', id));
       if (!candidate && (pathKey(path.dirname(directory)) !== pathKey(path.join(home, 'backups')) ||
           (await probePaths([directory]))[0] !== 'missing')) throw refusal('A new backup destination directly inside HOME/backups is required');
       const forecast = Math.ceil(first.bytes * 2.2) + 16 * 1024 ** 2 + Buffer.byteLength(canonical(first.manifest)) * 4;
-      await runLifecycle('backup', { ...options, phase: 'resize', reservation, expectedAdditionalBytes: forecast });
+      await reserve(forecast);
       progress({ completedFiles: 0, completedBytes: 0 });
       point ??= { id, originalName: path.basename(directory), legacy: false, complete: false, at: now, reason, format,
+        ...(project ? { storageProject: project } : {}),
         schemaHash: first.manifest.schemaSha256, contentFingerprint: first.contentFingerprint, directory,
         provenance: binding.provenance, aliases: [{ name: path.basename(directory), at: now }], counts: {
           tables: first.manifest.tables.length, objects: first.manifest.objects.length }, pinned: false,
@@ -429,9 +709,18 @@ export async function maintainBackups({ home, lease, reason = 'routine', now = n
       await saveIndex(home, lease, index);
       if (!candidate) await initializePoint(home, lease, index, point, { progress });
       progress({ completedFiles: 0, completedBytes: 0 });
+      let firstObjectProofs;
+      if (candidate && project && !scratchAvailable) {
+        const versions = storageObjectVersions(first.manifest);
+        firstObjectProofs = new Map(first.manifest.objects.map(row =>
+          [objectKey(row), { id: row.metadata.id, size: row.size, sha256: row.sha256, ...versions.get(objectKey(row)) }]));
+      }
       const materialized = await captureBackupSnapshot({ ...binding, pageSize, now: point.at, progress,
+        readVerifiedObject: project ? async request => await stage?.read(request) ?? await readPrevious(request) : undefined,
+        firstObjectProofs, fullReadKeys, storage: receipt.storage,
         sink: await materializationSink(directory, first, getFreeBytes, { ...continuation, identity: point.directoryIdentity, progress }) });
       if (materialized.contentFingerprint !== first.contentFingerprint) throw refusal('Backup snapshot changed before materialization completed');
+      await closeStorageInputs();
       if (!continuation?.existing.has('manifest.json')) {
         const bytes = Buffer.from(JSON.stringify(materialized.manifest, null, 2) + '\n');
         progress({ phase: 'manifest-create' });
@@ -447,16 +736,24 @@ export async function maintainBackups({ home, lease, reason = 'routine', now = n
       await freshBudget(home, Math.ceil(first.bytes * 1.1) + 16 * 1024 ** 2, getFreeBytes);
       await preparePointArchive(home, lease, point, checked, progress);
       await holdPointPublication(home, lease, point, checked, async () => {
+        if (project) {
+          await materialized.verifyTablesSource();
+          await materialized.verifyStorageSource();
+        }
         const previous = { complete: point.complete, verifiedAt: point.verifiedAt, recovery: point.recovery,
-          lastComplete: index.lastComplete, lastAttempt: index.lastAttempt };
+          lastComplete: index.lastComplete, lastAttempt: index.lastAttempt, lastFullStorage: index.lastFullStorage };
         point.complete = true; point.verifiedAt = now;
         if (candidate) point.recovery = { ...point.recovery, status: 'completed' };
         index.lastComplete = { id, at: now, schemaHash: point.schemaHash };
+        recordFullStorage(point);
         index.lastAttempt = { at: now, reason, passed: true, ...(candidate ? { resumed: id } : { created: id }) };
         try { await saveIndexHeld(home, index); }
         catch (error) {
           Object.assign(point, { complete: previous.complete, verifiedAt: previous.verifiedAt, recovery: previous.recovery });
-          index.lastComplete = previous.lastComplete; index.lastAttempt = previous.lastAttempt; throw error;
+          index.lastComplete = previous.lastComplete; index.lastAttempt = previous.lastAttempt;
+          if (previous.lastFullStorage) index.lastFullStorage = previous.lastFullStorage;
+          else delete index.lastFullStorage;
+          throw error;
         }
       }, { progress });
       if (candidate) receipt.resumed.push(id);
@@ -492,6 +789,14 @@ export async function maintainBackups({ home, lease, reason = 'routine', now = n
       'Backup could not be verified; the dependent maintenance operation must not continue'), { code: failure.code, receipt, cause: error });
     throw primaryFailure;
   } finally {
+    for (const dispose of [stage?.dispose, closePreviousInput]) {
+      if (!dispose) continue;
+      try { await dispose(); }
+      catch (cleanup) {
+        (receipt.cleanupFailures ??= []).push({ operation: 'storage-scratch-cleanup', code: safeFailure(cleanup, {}).code });
+        if (index) { index.lastReceipt = receipt; await saveIndex(home, lease, index).catch(() => {}); }
+      }
+    }
     try { await runLifecycle('backup', { ...options, phase: 'finish', reservation, passed }); }
     catch (cleanup) {
       (receipt.cleanupFailures ??= []).push({ operation: 'reservation-finish', code: safeFailure(cleanup, {}).code });
@@ -518,11 +823,18 @@ async function verifyPoint(home, point) {
         manifest.schemaSha256 !== point.schemaHash || manifest.tables?.length !== point.counts?.tables ||
         manifest.objects?.length !== point.counts?.objects || snapshotFingerprint(manifest, files) !== point.contentFingerprint) throw refusal('Archived backup fingerprint or schema differs');
     if (!validHash(metadata.metadataSha256)) throw refusal('The verified archive sidecar hash is missing');
-    return { ...verified, metadataSha256: metadata.metadataSha256 };
+    storageObjectVersions(manifest);
+    if (point.storageProject !== undefined && point.storageProject !== manifest.storageVersions?.project) {
+      throw refusal('Archived backup Storage project differs');
+    }
+    return { ...verified, manifest, metadataSha256: metadata.metadataSha256 };
   }
   if (!point.directory || pathKey(path.dirname(point.directory)) !== pathKey(path.join(home, 'backups'))) throw refusal('The raw backup is outside its managed slot');
   const checked = await verifyBackupBytes(point.directory);
   if (checked.contentFingerprint !== point.contentFingerprint) throw refusal('Previous backup bytes differ');
+  if (point.storageProject !== undefined && point.storageProject !== checked.manifest.storageVersions?.project) {
+    throw refusal('Backup Storage project differs');
+  }
   return checked;
 }
 

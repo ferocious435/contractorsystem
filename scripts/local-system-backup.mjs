@@ -66,16 +66,45 @@ async function storageListing(client) {
   return { buckets, objects };
 }
 
-// Hash-only by default. Materialization supplies a sequential sink. Every pass
-// downloads fresh bytes and independently rereads all table pages.
-export async function captureBackupSnapshot({ client, schemaBytes, pageSize, sink, progress = () => {}, now = new Date().toISOString() }) {
+export const strongStorageETag = value => typeof value === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value);
+export const initialStorageTraffic = () => ({ downloadedBytes: 0, downloadedObjects: 0, localPointReads: 0, localStagedReads: 0 });
+
+export async function readStorageVersions(client, listing, { strict = false, etags, requireETag = false } = {}) {
+  const versions = new Map();
+  for (const { bucket, key, metadata } of listing.objects) {
+    const identity = canonical([bucket, key]);
+    versions.set(identity, null);
+    const files = client.storage.from(bucket);
+    if (typeof files.info !== 'function') continue;
+    let result;
+    try { result = await files.info(key); }
+    catch { continue; }
+    const info = result?.data;
+    if (strict && !result?.error && info && (
+      typeof info.id === 'string' && info.id !== metadata.id ||
+      Number.isSafeInteger(info.size) && info.size !== metadata.metadata?.size
+    )) throw refusal('Storage listing and version metadata differ');
+    if (result?.error || !info || typeof metadata.id !== 'string' || info.id !== metadata.id ||
+        !Number.isSafeInteger(info.size) || info.size < 0 || info.size !== metadata.metadata?.size ||
+        typeof info.version !== 'string' || !info.version.trim() || requireETag && !strongStorageETag(info.etag)) continue;
+    versions.set(identity, info.version);
+    if (strongStorageETag(info.etag)) etags?.set(identity, info.etag);
+  }
+  return versions;
+}
+
+// Each pass independently rereads tables. Storage can use guarded bytes with a
+// proven version and hash, or read fresh bytes from the remote source.
+export async function captureBackupSnapshot({ client, schemaBytes, pageSize, sink, sourceProject,
+  readVerifiedObject, stageVerifiedObject, watchDownloadETag, firstObjectProofs, fullReadKeys = new Set(),
+  storage = initialStorageTraffic(), progress = () => {}, now = new Date().toISOString() }) {
   pageSize = parsePageSize(pageSize);
   schemaBytes = Buffer.from(schemaBytes);
   const tables = publicTables(JSON.parse(schemaBytes.toString('utf8'))), files = [];
   const manifest = { version: 2, createdAt: now, schemaSha256: backupHash(schemaBytes), tables: [], buckets: [], objects: [], errors: [] };
-  async function record(file, produce, materialize = true) {
+  async function record(file, produce, materialize = true, outputFor = sink) {
     const hash = createHash('sha256'); let size = 0;
-    const output = materialize ? await sink?.(file) : null;
+    const output = materialize ? await outputFor?.(file) : null;
     let failure;
     try {
       await produce(async chunk => { chunk = Buffer.from(chunk); size += chunk.length;
@@ -123,39 +152,112 @@ export async function captureBackupSnapshot({ client, schemaBytes, pageSize, sin
   progress({ phase: 'storage-list' });
   const listing = await storageListing(client);
   manifest.buckets = listing.buckets;
+  const etags = new Map();
+  const versions = sourceProject ? await readStorageVersions(client, listing,
+    { strict: true, etags, requireETag: Boolean(watchDownloadETag) }) : null;
+  if (versions) manifest.storageVersions = { project: sourceProject, objects: [] };
   for (const object of listing.objects) {
     const expected = object.metadata.metadata?.size;
     if (!Number.isSafeInteger(expected) || expected < 0) throw refusal('Storage object size is unavailable');
-    progress({ phase: 'storage-download' });
-    const response = await client.storage.from(object.bucket).download(object.key);
-    if (response.error || !response.data) throw refusal('Storage download failed');
-    const entry = await record('objects/' + backupHash(object.bucket + '\0' + object.key), async push => {
-      if (typeof response.data.stream === 'function') {
-        let size = 0;
-        progress({ phase: 'storage-read' });
-        for await (const chunk of response.data.stream()) {
-          size += chunk.length;
-          if (size > expected) throw refusal('Storage bytes exceed the listed object size');
-          await push(chunk);
-          progress({ phase: 'storage-read' });
-        }
-      } else {
-        if (!Number.isSafeInteger(response.data.size) || response.data.size !== expected ||
-            expected > 16 * 1024 ** 2) throw refusal('Storage object requires bounded streaming');
-        await push(Buffer.from(await response.data.arrayBuffer()));
+    const { bucket, key } = object;
+    const file = 'objects/' + backupHash(bucket + '\0' + key);
+    const keyIdentity = canonical([bucket, key]);
+    const identity = { bucket, key, version: versions?.get(keyIdentity), etag: etags.get(keyIdentity) ?? null,
+      id: object.metadata.id, size: expected, file };
+    if (versions && !identity.version) fullReadKeys.add(keyIdentity);
+    const local = identity.version && !fullReadKeys.has(keyIdentity) ? await readVerifiedObject?.(identity) : null;
+    let source, expectedHash = local?.sha256;
+    if (local) {
+      if (!/^[a-f0-9]{64}$/.test(expectedHash)) {
+        await local.dispose?.();
+        throw refusal('Local Storage object has no verified SHA-256');
       }
-    });
-    if (entry.size !== expected) throw refusal('Storage bytes differ from the listed object size');
-    manifest.objects.push({ ...object, ...entry });
+      source = local.stream;
+      if (local.staged) storage.localStagedReads++;
+      else storage.localPointReads++;
+    } else {
+      progress({ phase: 'storage-download' });
+      const storageClient = client.storage.from(bucket);
+      const finishETag = identity.version ? watchDownloadETag?.() : null;
+      let response, streamed, downloadedETag;
+      try {
+        const download = versions ? storageClient.download(key, {}, { cache: 'no-store' }) : storageClient.download(key);
+        streamed = versions && typeof download?.asStream === 'function';
+        response = await (streamed ? download.asStream() : download);
+      } finally { downloadedETag = finishETag?.(); }
+      if (response?.error || !response?.data) throw refusal('Storage download failed');
+      const { data } = response;
+      storage.downloadedObjects++;
+      if (finishETag && !strongStorageETag(downloadedETag)) {
+        const proof = firstObjectProofs?.get(keyIdentity);
+        if (proof?.version === identity.version && proof.etag === identity.etag && proof.id === identity.id &&
+            proof.size === identity.size && /^[a-f0-9]{64}$/.test(proof.sha256)) {
+          expectedHash = proof.sha256;
+        } else fullReadKeys.add(keyIdentity);
+      } else if (finishETag && identity.etag !== downloadedETag) {
+        if (streamed) await data.cancel().catch(() => {});
+        throw refusal('Storage download ETag differs from the version metadata');
+      }
+      if (streamed) source = data;
+      else if (typeof data.stream === 'function') source = data.stream();
+      else {
+        if (!Number.isSafeInteger(data.size) || data.size !== expected ||
+            expected > 16 * 1024 ** 2) throw refusal('Storage object requires bounded streaming');
+        source = [Buffer.from(await data.arrayBuffer())];
+      }
+    }
+    if (fullReadKeys.has(keyIdentity)) {
+      identity.version = null;
+      identity.etag = null;
+    }
+    const outputFor = !local && identity.version && stageVerifiedObject && !sink ? () => stageVerifiedObject(identity) : sink;
+    const produce = async push => {
+      let size = 0;
+      const verification = expectedHash ? createHash('sha256') : null;
+      for await (const chunk of source) {
+        size += chunk.length;
+        if (!local) storage.downloadedBytes += chunk.length;
+        if (size > expected) throw refusal('Storage bytes exceed the listed object size');
+        verification?.update(chunk);
+        progress({ phase: 'storage-read' });
+        await push(chunk);
+      }
+      if (size !== expected) throw refusal('Storage bytes differ from the listed object size');
+      if (verification && verification.digest('hex') !== expectedHash) throw refusal('Storage object hash differs from the verified bytes');
+    };
+    try {
+      const entry = await record(file, produce, true, outputFor);
+      manifest.objects.push({ ...object, ...entry });
+      if (versions) manifest.storageVersions.objects.push({ bucket, key, version: identity.version, etag: identity.etag });
+    } finally { await local?.dispose?.(); }
   }
-  progress({ phase: 'source-verify' });
-  if (canonical(await storageListing(client)) !== canonical(listing)) throw refusal('Storage listing changed during the backup');
-  for (const table of manifest.tables) {
-    const again = await record(table.file, push => rows(table, push), false);
-    if (again.sha256 !== table.sha256 || again.size !== table.size) throw refusal('Table rows changed during the backup: ' + table.name);
-  }
+  const verifyStorageSource = async () => {
+    progress({ phase: 'source-verify' });
+    const current = await storageListing(client);
+    if (canonical(current) !== canonical(listing)) throw refusal('Storage listing changed during the backup');
+    if (versions) {
+      const currentETags = new Map();
+      const currentVersions = await readStorageVersions(client, current,
+        { strict: true, etags: currentETags, requireETag: Boolean(watchDownloadETag) });
+      if (canonical([...currentVersions]) !== canonical([...versions]) || canonical([...currentETags]) !== canonical([...etags])) {
+        throw refusal('Storage version changed during the backup');
+      }
+      // A previously checked object may change while later info calls are in progress.
+      if (canonical(await storageListing(client)) !== canonical(listing)) throw refusal('Storage listing changed during the backup');
+    }
+  };
+  const verifyTablesSource = async () => {
+    for (const table of manifest.tables) {
+      const again = await record(table.file, push => rows(table, push), false);
+      if (again.sha256 !== table.sha256 || again.size !== table.size) throw refusal('Table rows changed during the backup: ' + table.name);
+    }
+  };
+  if (!versions) await verifyStorageSource();
+  await verifyTablesSource();
+  if (versions) await verifyStorageSource();
   manifest.finishedAt = now;
-  return { manifest, files, bytes: files.reduce((sum, file) => sum + file.size, 0), contentFingerprint: snapshotFingerprint(manifest, files) };
+  return { manifest, files, storage, verifyStorageSource, verifyTablesSource,
+    bytes: files.reduce((sum, file) => sum + file.size, 0), contentFingerprint: snapshotFingerprint(manifest, files) };
 }
 
 export async function backupMain(args = process.argv.slice(2)) {

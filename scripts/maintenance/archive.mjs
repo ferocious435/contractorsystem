@@ -213,9 +213,9 @@ export async function deleteArchivedTarget({ archive, target, targetFingerprint,
     targetIdentity, targetFingerprint, resume, managedProofSha256,
   }, authorize, commitScope);
 }
-// Guarded streaming read. The native process holds the source (including all
-// streams) until the final hash. Only a chunk, never the whole table, is JSON/base64.
-export async function readGuardedBackupFile(file, expectedSha256, { chunkBytes = 65536 } = {}) {
+// The native process holds the source until the final hash. Backpressure keeps
+// only one bounded chunk in flight between the native guard and its caller.
+export async function openGuardedBackupFile(file, expectedSha256, { chunkBytes = 65536 } = {}) {
   if (!validDigest(expectedSha256) || !Number.isInteger(chunkBytes) || chunkBytes < 1 || chunkBytes > 65536 || process.platform !== 'win32') throw refusal('Invalid guarded backup stream');
   const system = absolutePath(process.env.SystemRoot || 'C:\\Windows');
   const child = spawn(path.join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
@@ -225,21 +225,38 @@ export async function readGuardedBackupFile(file, expectedSha256, { chunkBytes =
   const done = new Promise(resolve => child.once('close', resolve));
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   child.stdin.write(JSON.stringify(windowsInspectionSource) + '\n' + JSON.stringify({ operation: 'backup-stream', file: absolutePath(file), archiveSha256: expectedSha256, maximumBytes: chunkBytes }) + '\n');
-  const chunks = [], digest=createHash('sha256'); let bytes = 0, result;
+  const dispose = async () => { child.stdin.end(); await done; };
   try {
     const first = await lines.next();
     if (first.done || JSON.parse(first.value).phase !== 'read') throw refusal('Backup source stream cannot be held safely');
-    child.stdin.write('next\n');
-    for (;;) {
-      const row = await lines.next(); if (row.done) throw refusal('Backup stream ended early');
-      const value = JSON.parse(row.value);
-      if (typeof value.chunk !== 'string') { result = value; break; }
-      const chunk = Buffer.from(value.chunk, 'base64');
-      if (!chunk.length || chunk.length > chunkBytes) throw refusal('Backup stream chunk exceeds its bound');
-      chunks.push(chunk); digest.update(chunk); bytes += chunk.length; child.stdin.write('next\n');
-    }
-    child.stdin.end();
-    if (!(await lines.next()).done || await done !== 0 || result.sha256 !== expectedSha256 || result.bytes !== bytes || digest.digest('hex')!==expectedSha256) throw refusal('Backup stream did not finish with the expected bytes');
-    return Buffer.concat(chunks, bytes);
-  } finally { child.stdin.end(); await done; }
+  } catch (error) { await dispose(); throw error; }
+  async function* read() {
+    const digest = createHash('sha256');
+    let bytes = 0, result;
+    try {
+      for (;;) {
+        child.stdin.write('next\n');
+        const row = await lines.next();
+        if (row.done) throw refusal('Backup stream ended early');
+        const value = JSON.parse(row.value);
+        if (typeof value.chunk !== 'string') { result = value; break; }
+        const chunk = Buffer.from(value.chunk, 'base64');
+        if (!chunk.length || chunk.length > chunkBytes) throw refusal('Backup stream chunk exceeds its bound');
+        digest.update(chunk);
+        bytes += chunk.length;
+        yield chunk;
+      }
+      child.stdin.end();
+      if (!(await lines.next()).done || await done !== 0 || result.sha256 !== expectedSha256 || result.bytes !== bytes ||
+          digest.digest('hex') !== expectedSha256) throw refusal('Backup stream did not finish with the expected bytes');
+    } finally { await dispose(); }
+  }
+  return { stream: read(), dispose };
+}
+
+export async function readGuardedBackupFile(file, expectedSha256, options) {
+  const input = await openGuardedBackupFile(file, expectedSha256, options);
+  const chunks = [];
+  for await (const chunk of input.stream) chunks.push(chunk);
+  return Buffer.concat(chunks);
 }

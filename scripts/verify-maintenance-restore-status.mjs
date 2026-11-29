@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 
-const source = await fs.readFile(new URL('./local-system-restore.mjs', import.meta.url), 'utf8');
+const source = (await fs.readFile(new URL('./local-system-restore.mjs', import.meta.url), 'utf8')).replaceAll('\r\n', '\n');
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
 // Execute the exact terminal orchestration and availability bodies in memory.

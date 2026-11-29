@@ -14,11 +14,12 @@ const ident=s=>'"'+String(s).replaceAll('"','""')+'"',literal=s=>"'"+String(s).r
 const trusted = new WeakMap();
 const managedFormat='backup-v2+zip-v1';
 
-async function ownScratch(scratchRoot) {
+async function ownScratch(scratchRoot, scratchName = 'restore-' + crypto.randomUUID()) {
   scratchRoot=assertNarrowRoot(path.resolve(scratchRoot));
   if(path.basename(scratchRoot)!=='restore-scratch'||path.basename(path.dirname(scratchRoot))!=='maintenance-state')throw refusal('Invalid restore scratch root');
+  if(typeof scratchName!=='string'||!/^restore-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(scratchName))throw refusal('Invalid restore scratch directory name');
   await nativeArchiveOperation('ensure-directories',{records:[scratchRoot]});
-  const directory=path.join(scratchRoot,'restore-'+crypto.randomUUID());
+  const directory=path.join(scratchRoot,scratchName);
   const initial=await nativeArchiveOperation('restore-scratch-create',{target:directory,destination:scratchRoot});
   const entries=new Map([['',{path:'artifact',directory:true,size:0,sha256:null}]]);
   const admit=rows=>{for(const row of rows){if(typeof row.path!=='string'||!row.path||row.path.startsWith('/')||row.path.split('/').some(part=>!part||part==='..'||part==='.'))throw refusal('Invalid owned scratch entry');
@@ -32,7 +33,7 @@ async function ownScratch(scratchRoot) {
   };
 }
 
-export async function resolveBackupInput(input,{scratchRoot}={}) {
+export async function resolveBackupInput(input,{scratchRoot,scratchName}={}) {
   const source=path.resolve(input);
   await requirePlainPath(source);
   const stat=await fsp.lstat(source);
@@ -42,7 +43,7 @@ export async function resolveBackupInput(input,{scratchRoot}={}) {
   if(verified.format!=='zip-v1'||verified.references?.length||verified.generatedOmissions?.length||verified.managedProofSha256||verified.rebuildBasis||verified.omittedJunctions?.length||
     !verified.entries.some(row=>row.path==='artifact/manifest.json'&&!row.directory)||
     verified.entries.some(row=>row.path!=='artifact'&&!row.path.startsWith('artifact/')))throw refusal('Expected a standalone business backup ZIP');
-  const scratch=await ownScratch(scratchRoot);
+  const scratch=await ownScratch(scratchRoot,scratchName);
   try {
     const receipt=await extractVerifiedArchive(source,path.join(scratch.directory,'input'),{target:scratch.directory,targetIdentity:scratch.identity});
     if(!Array.isArray(receipt.ownedEntries))throw refusal('Native extraction omitted its owned manifest');

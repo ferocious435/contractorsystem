@@ -8,10 +8,10 @@ import { test } from 'node:test';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { backupDue, selectBackupRetention, verifyBackupBytes, maintainBackups, rotationEvidenceMatches, backupPinsPoint,
+import { backupDue, fullStorageVerificationDue, selectBackupRetention, verifyBackupBytes, maintainBackups, rotationEvidenceMatches, backupPinsPoint,
   updateBackupIndex, backupStatus } from './maintenance/backups.mjs';
 import { localHomes } from './maintenance/policy.mjs';
-import { captureBackupSnapshot, parsePageSize } from './local-system-backup.mjs';
+import { captureBackupSnapshot, parsePageSize, readStorageVersions } from './local-system-backup.mjs';
 import { withMaintenanceLock, withReservationGate } from './maintenance/guard.mjs';
 import { nativeArchiveOperation, openBackupFile, catalogArchiveGroups, publishEvidenceArchive, deleteArchivedTarget, measureArchiveTargets, verifyArchive } from './maintenance/archive.mjs';
 import { updateTask, readTask } from './maintenance/inventory.mjs';
@@ -43,6 +43,409 @@ function client({ rows = [{ id: 'one', value: 1 }], object = 'abc', fail = false
     }; } },
   };
 }
+function revisionClient({ files = { 'sample.txt': ['abc', 'rev-a'] }, versionAt, failAfter, etag } = {}) {
+  const source = client({ failAfter });
+  const storage = source.storage.from;
+  let requests = 0, downloads = 0;
+  source.storage.from = bucket => ({
+    ...storage(bucket),
+    async list() {
+      return { data: Object.entries(files).map(([key, [bytes]]) => ({
+        id: key, name: key, metadata: { size: Buffer.byteLength(bytes) }, updated_at: 'fixed',
+      })) };
+    },
+    async info(key) {
+      const [bytes, version] = files[key];
+      return { data: { id: key, version: versionAt ? versionAt(++requests, version) : version, size: Buffer.byteLength(bytes), etag } };
+    },
+    async download(key) {
+      if (++downloads > (failAfter ?? Infinity)) return { error: { code: 'offline' } };
+      return { data: new Blob([files[key][0]]) };
+    },
+  });
+  Object.defineProperty(source, 'downloads', { get: () => downloads });
+  return source;
+}
+const storageDay = n => new Date(Date.UTC(2026, 10, 29 + n, 20)).toISOString();
+const runStorage = (home, client, n, options = {}) => withMaintenanceLock(home, 'versioned-storage-fixture', lease =>
+  maintainBackups({ home, lease, client, sourceProject: 'project-a', schemaBytes, now: storageDay(n), ...options }));
+const storageIndex = async home => JSON.parse(await fs.readFile(path.join(home, 'maintenance-state', 'backup-index.json'), 'utf8'));
+test('capture checks remote revisions independently of the listing', async () => {
+  const source = revisionClient({ versionAt: count => 'rev-' + count });
+  await assert.rejects(captureBackupSnapshot({ client: source, schemaBytes, sourceProject: 'project-a' }),
+    /Storage version changed/);
+});
+
+test('capture refuses a listing change while checking another object version', async () => {
+  const files = { a: ['abc', 'rev-a'], b: ['xyz', 'rev-b'] };
+  const source = revisionClient({ files });
+  const storage = source.storage.from;
+  let lastObjectChecks = 0;
+  source.storage.from = bucket => {
+    const handle = storage(bucket);
+    return {
+      ...handle,
+      async list() {
+        const result = await handle.list();
+        result.data.find(row => row.name === 'a').updated_at = files.a[1];
+        return result;
+      },
+      async info(key) {
+        if (key === 'b' && ++lastObjectChecks === 2) files.a = ['new', 'rev-new'];
+        return handle.info(key);
+      },
+    };
+  };
+  await assert.rejects(captureBackupSnapshot({ client: source, schemaBytes, sourceProject: 'project-a' }),
+    /Storage listing changed/);
+});
+
+test('version-aware capture requests fresh network bytes and uses the SDK stream', async () => {
+  const source = revisionClient();
+  const storage = source.storage.from;
+  source.storage.from = bucket => ({
+    ...storage(bucket),
+    download(_key, _options, parameters) {
+      assert.equal(parameters?.cache, 'no-store');
+      return {
+        then() { assert.fail('The SDK download must not buffer the object'); },
+        async asStream() { return { data: new Blob(['abc']).stream() }; },
+      };
+    },
+  });
+  const snapshot = await captureBackupSnapshot({ client: source, schemaBytes, sourceProject: 'project-a' });
+  assert.equal(snapshot.storage.downloadedBytes, 3);
+});
+
+test('capture refuses to assign a Storage version to bytes with a different response ETag', async () => {
+  const source = revisionClient();
+  const storage = source.storage.from;
+  source.storage.from = bucket => ({
+    ...storage(bucket),
+    async info(key) {
+      const result = await storage(bucket).info(key);
+      return { data: { ...result.data, etag: '"version-a"' } };
+    },
+  });
+  await assert.rejects(captureBackupSnapshot({ client: source, schemaBytes, sourceProject: 'project-a',
+    watchDownloadETag: () => () => '"version-b"' }), /Storage download ETag differs/);
+});
+
+test('capture downloads fresh bytes when the response does not contain a strong ETag', async () => {
+  const source = revisionClient();
+  const storage = source.storage.from;
+  source.storage.from = bucket => ({
+    ...storage(bucket),
+    async info(key) {
+      const result = await storage(bucket).info(key);
+      return { data: { ...result.data, etag: '"version-a"' } };
+    },
+  });
+  const snapshot = await captureBackupSnapshot({ client: source, schemaBytes, sourceProject: 'project-a',
+    watchDownloadETag: () => () => 'W/"version-a"',
+    stageVerifiedObject() { assert.fail('Unconfirmed download was staged'); },
+  });
+  assert.equal(snapshot.manifest.storageVersions.objects[0].version, null);
+  assert.equal(snapshot.storage.downloadedBytes, 3);
+});
+
+test('two passes retain full reads after the first response lacks a strong ETag', async () => {
+  const source = revisionClient();
+  const storage = source.storage.from;
+  let requests = 0;
+  source.storage.from = bucket => ({
+    ...storage(bucket),
+    async info(key) {
+      const result = await storage(bucket).info(key);
+      return { data: { ...result.data, etag: '"version-a"' } };
+    },
+  });
+  const options = { client: source, schemaBytes, sourceProject: 'project-a', fullReadKeys: new Set(),
+    watchDownloadETag: () => () => ++requests === 1 ? null : '"version-a"',
+  };
+  const first = await captureBackupSnapshot(options);
+  const second = await captureBackupSnapshot({ ...options,
+    readVerifiedObject() { assert.fail('The second pass must read the object from Storage'); },
+  });
+  assert.equal(second.contentFingerprint, first.contentFingerprint);
+  assert.equal(second.manifest.storageVersions.objects[0].version, null);
+  assert.equal(source.downloads, 2);
+});
+
+test('capture records received bytes in the shared traffic counters when the source is truncated', async () => {
+  const storage = { downloadedBytes: 0, downloadedObjects: 0, localPointReads: 0, localStagedReads: 0 };
+  const source = revisionClient();
+  const bucket = source.storage.from;
+  source.storage.from = name => ({ ...bucket(name), async download() { return { data: new Blob(['a']) }; } });
+  await assert.rejects(captureBackupSnapshot({ client: source, schemaBytes, sourceProject: 'project-a', storage }),
+    /listed object size/);
+  assert.equal(storage.downloadedBytes, 1);
+});
+
+test('a first-pass proof cannot authorize changed bytes or a conflicting strong ETag', async () => {
+  const etag = '"verified-object"';
+  const firstObjectProofs = new Map([['["sample","sample.txt"]', {
+    id: 'sample.txt', version: 'rev-a', etag, size: 3, sha256: hash('abc'),
+  }]]);
+  const options = { schemaBytes, sourceProject: 'project-a', firstObjectProofs };
+  await assert.rejects(captureBackupSnapshot({ ...options,
+    client: revisionClient({ files: { 'sample.txt': ['xyz', 'rev-a'] }, etag }),
+    watchDownloadETag: () => () => 'W/' + etag,
+  }), /hash differs from the verified bytes/);
+  await assert.rejects(captureBackupSnapshot({ ...options,
+    client: revisionClient({ etag }), watchDownloadETag: () => () => '"different-object"',
+  }), /Storage download ETag differs/);
+});
+
+test('guarded local object reader yields bounded chunks', async t => {
+  const home = await fixture(t);
+  const bytes = Buffer.alloc(150000, 'b');
+  const file = path.join(home, 'large-object');
+  await fs.writeFile(file, bytes);
+  const { openGuardedBackupFile } = await import('./maintenance/archive.mjs');
+  const local = await openGuardedBackupFile(file, hash(bytes));
+  const sizes = [];
+  try { for await (const chunk of local.stream) sizes.push(chunk.length); }
+  finally { await local.dispose(); }
+  assert.deepEqual(sizes, [65536, 65536, 18928]);
+});
+
+test('full Storage verification turns due at local midnight on the seventh day', () => {
+  const lastFull = { at: '2026-11-29T21:59:00.000Z' };
+  assert.equal(fullStorageVerificationDue({ now: '2026-12-05T21:59:00.000Z', lastFull }), false);
+  assert.equal(fullStorageVerificationDue({ now: '2026-12-05T22:00:00.000Z', lastFull }), true);
+  assert.equal(fullStorageVerificationDue({ now: storageDay(0), lastFull: { at: storageDay(1) } }), true);
+});
+
+test('full storage verification uses seven Jerusalem calendar days and is saved only after success', async t => {
+  const home = await fixture(t);
+  const first = revisionClient();
+  await runStorage(home, first, 0);
+  assert.equal(first.downloads, 1);
+  const oldTimezone = process.env.TZ;
+  try {
+    process.env.TZ = 'Pacific/Honolulu';
+    const repeat = revisionClient();
+    await runStorage(home, repeat, 6);
+    assert.equal(repeat.downloads, 0);
+    await assert.rejects(runStorage(home, revisionClient({ failAfter: 0 }), 7));
+    assert.equal((await storageIndex(home)).lastFullStorage.at, storageDay(0));
+    for (const reason of ['before-data-change', 'before-schema-change']) {
+      const urgent = revisionClient();
+      await runStorage(home, urgent, 8, { reason });
+      assert.equal(urgent.downloads, 1);
+    }
+    assert.equal((await storageIndex(home)).lastFullStorage.at, storageDay(8));
+  } finally {
+    if (oldTimezone === undefined) delete process.env.TZ;
+    else process.env.TZ = oldTimezone;
+  }
+});
+
+test('same-size replacement downloads one file and new and removed objects stay consistent', async t => {
+  const home = await fixture(t);
+  const first = revisionClient({ files: { changed: ['abc', 'rev-a'], kept: ['old', 'rev-old'], removed: ['drop', 'rev-drop'] } });
+  const previous = await runStorage(home, first, 0);
+  const second = revisionClient({ files: { changed: ['xyz', 'rev-b'], kept: ['old', 'rev-old'], added: ['new', 'rev-new'] } });
+  const result = await runStorage(home, second, 1);
+  assert.equal(second.downloads, 2);
+  assert.equal(result.storage.downloadedBytes, 6);
+  const scratchRoot = path.join(home, 'maintenance-state', 'restore-scratch'), scratchName = 'restore-' + randomUUID();
+  const input = await (await import('./local-system-restore.mjs')).resolveBackupInput(result.verification.archive,
+    { scratchRoot, scratchName });
+  assert.equal(input.directory, path.join(scratchRoot, scratchName, 'input', 'artifact'));
+  try {
+    const verified = await verifyBackupBytes(input.directory);
+    assert.deepEqual(verified.manifest.objects.map(row => row.key), ['added', 'changed', 'kept']);
+    assert.equal(verified.manifest.objects.find(row => row.key === 'changed').sha256, hash('xyz'));
+    assert.equal((await verifyArchive(previous.verification.archive)).entries.filter(entry => /artifact\/objects\/[^/]+/.test(entry.path)).length, 3);
+  } finally { await input.dispose(); }
+  await assert.rejects(fs.stat(path.join(scratchRoot, scratchName)), { code: 'ENOENT' });
+});
+
+test('a ZIP refusal does not allocate the reserved extraction path', async t => {
+  const home = await fixture(t);
+  const file = path.join(home, 'invalid.zip');
+  await fs.writeFile(file, 'not a backup');
+  const scratchRoot = path.join(home, 'maintenance-state', 'restore-scratch'), scratchName = 'restore-' + randomUUID();
+  const { resolveBackupInput } = await import('./local-system-restore.mjs');
+  await assert.rejects(resolveBackupInput(file, { scratchRoot, scratchName }));
+  await assert.rejects(fs.stat(path.join(scratchRoot, scratchName)), { code: 'ENOENT' });
+});
+
+test('invalid local object is fetched again and another project cannot supply local bytes', async t => {
+  const home = await fixture(t);
+  const first = await runStorage(home, revisionClient(), 0);
+  await fs.appendFile(first.verification.archive, 'damaged');
+  const second = revisionClient();
+  await runStorage(home, second, 1);
+  assert.equal(second.downloads, 1);
+  const third = revisionClient();
+  await runStorage(home, third, 2, { sourceProject: 'project-b' });
+  assert.equal(third.downloads, 1);
+});
+
+test('missing version requires full read', async t => {
+  const home = await fixture(t);
+  await runStorage(home, revisionClient(), 0);
+  const missing = revisionClient({ files: { 'sample.txt': ['xyz', undefined] } });
+  await runStorage(home, missing, 1);
+  assert.equal(missing.downloads, 2);
+  assert.equal((await storageIndex(home)).lastFullStorage.at, storageDay(1));
+});
+
+test('an interrupted fresh object leaves only the failed receipt after owned staging cleanup', async t => {
+  const home = await fixture(t);
+  const state = path.join(home, 'maintenance-state');
+  await fs.mkdir(state, { recursive: true });
+  const absentExtraction = path.join(state, 'restore-scratch', 'restore-' + randomUUID());
+  await fs.writeFile(path.join(state, 'backup-index.json'), JSON.stringify({
+    version: 1, points: [], lastAttempt: null, lastComplete: null,
+    storageStage: { version: 1, extractionPending: absentExtraction },
+  }));
+  const source = revisionClient();
+  const storage = source.storage.from;
+  source.storage.from = bucket => ({
+    ...storage(bucket),
+    async download() { return { data: new Blob(['a']) }; },
+  });
+  await assert.rejects(runStorage(home, source, 0), error => {
+    assert.equal(error.receipt.failed.length, 1);
+    assert.equal(error.receipt.cleanupFailures, undefined);
+    assert.equal(error.receipt.storage.downloadedBytes, 1);
+    return true;
+  });
+  assert.deepEqual(await fs.readdir(path.join(home, 'maintenance-state', 'restore-scratch')), []);
+  const index = await storageIndex(home);
+  assert.equal(index.lastComplete, null);
+  assert.equal(index.lastFullStorage, undefined);
+  assert.equal(index.storageStage, undefined);
+});
+
+test('two starts preserve a stopped staging slot with unknown bytes and create no second slot', async t => {
+  const home = await fixture(t);
+  const root = path.join(home, 'maintenance-state', 'restore-scratch');
+  const directory = path.join(root, 'restore-00000000-0000-4000-8000-000000000001');
+  await fs.mkdir(root, { recursive: true });
+  const { identity } = await nativeArchiveOperation('restore-scratch-create', { target: directory, destination: root });
+  await nativeArchiveOperation('restore-scratch-objects', { target: directory, targetIdentity: identity });
+  const partial = path.join(directory, 'objects', hash('interrupted'));
+  await fs.writeFile(partial, 'unconfirmed partial bytes');
+  const storageStage = { version: 1, directory, identity, entries: [
+    { path: 'artifact', directory: true, size: 0, sha256: null },
+    { path: 'artifact/objects', directory: true, size: 0, sha256: null },
+  ] };
+  await fs.writeFile(path.join(home, 'maintenance-state', 'backup-index.json'), JSON.stringify({
+    version: 1, points: [], lastAttempt: null, lastComplete: null, storageStage,
+  }));
+  let stageCreates = 0;
+  let responseChecks = 0, infoChecks = 0;
+  await nativeRequests(request => {
+    if (request.operation === 'restore-scratch-create') stageCreates++;
+  }, async () => {
+    for (const n of [0, 1]) {
+      if (n === 1) {
+        const indexFile = path.join(home, 'maintenance-state', 'backup-index.json');
+        const index = await storageIndex(home);
+        storageStage.extractionPending = path.join(root, 'restore-' + randomUUID());
+        await fs.mkdir(storageStage.extractionPending);
+        await fs.writeFile(path.join(storageStage.extractionPending, 'unconfirmed'), 'unconfirmed extracted bytes');
+        await fs.writeFile(indexFile, JSON.stringify({ ...index, storageStage }));
+      }
+      const source = revisionClient();
+      const storage = source.storage.from;
+      if (n === 0) {
+        source.storage.from = bucket => ({ ...storage(bucket), async download() { return { data: new Blob(['a']) }; } });
+        await assert.rejects(runStorage(home, source, n));
+      } else {
+        source.storage.from = bucket => ({
+          ...storage(bucket),
+          async info(key) {
+            infoChecks++;
+            const { data } = await storage(bucket).info(key);
+            return { data: { ...data, etag: '"version-a"' } };
+          },
+        });
+        const result = await runStorage(home, source, n, {
+          watchDownloadETag: () => () => ++responseChecks === 1 ? '"version-a"' : 'W/"version-a"',
+        });
+        assert.equal(source.downloads, 2);
+        assert.equal(result.storage.downloadedBytes, 6);
+        assert.equal(result.created.length, 1);
+      }
+      assert.deepEqual((await storageIndex(home)).storageStage, storageStage);
+      assert.equal(await fs.readFile(partial, 'utf8'), 'unconfirmed partial bytes');
+      const retained = [directory, storageStage.extractionPending].filter(Boolean).map(value => path.basename(value)).sort();
+      assert.deepEqual((await fs.readdir(root)).sort(), retained);
+      if (n === 1) assert.equal(await fs.readFile(path.join(storageStage.extractionPending, 'unconfirmed'), 'utf8'), 'unconfirmed extracted bytes');
+    }
+  });
+  assert.equal(stageCreates, 0);
+  assert.equal(infoChecks, 0);
+  assert.equal(responseChecks, 0);
+});
+
+test('a corrupted staging object is fetched again and cannot publish a point', async t => {
+  const home = await fixture(t), source = revisionClient();
+  const directory = path.join(home, 'maintenance-state', 'restore-scratch', 'restore-00000000-0000-4000-8000-000000000001');
+  let modified;
+  await nativeRequests(request => {
+    if (request.operation === 'backup-stream' && path.dirname(path.dirname(request.file)) === directory) {
+      modified = request.file;
+      syncFs.writeFileSync(modified, 'xyz');
+    }
+  }, async () => {
+    await assert.rejects(runStorage(home, source, 0), error => {
+      assert.equal(error.receipt.storage.downloadedBytes, 6);
+      assert.equal(error.receipt.created.length, 0);
+      return true;
+    });
+  });
+  assert.equal(source.downloads, 2);
+  assert.ok(modified);
+  assert.equal(await fs.readFile(modified, 'utf8'), 'xyz');
+  assert.equal((await storageIndex(home)).lastComplete, null);
+});
+
+test('resume without scratch preserves the proven first-pass version if the second ETag is weak', async t => {
+  const etag = '"verified-object"';
+  const { home, point } = await incompleteFixture(t, candidate => { candidate.storageProject = 'project-a'; }, {
+    client: revisionClient({ etag }), sourceProject: 'project-a', watchDownloadETag: () => () => etag,
+  });
+  const extractionPending = path.join(home, 'maintenance-state', 'restore-scratch', 'restore-' + randomUUID());
+  await fs.mkdir(extractionPending, { recursive: true });
+  await fs.writeFile(path.join(extractionPending, 'unconfirmed'), 'keep unknown bytes');
+  const index = await storageIndex(home);
+  await fs.writeFile(path.join(home, 'maintenance-state', 'backup-index.json'),
+    JSON.stringify({ ...index, storageStage: { version: 1, extractionPending } }));
+  const source = revisionClient({ etag });
+  let responses = 0;
+  const result = await runStorage(home, source, 0, {
+    resume: point.id, watchDownloadETag: () => () => ++responses === 1 ? etag : 'W/' + etag,
+  });
+  assert.deepEqual(result.resumed, [point.id]);
+  assert.equal(result.storage.downloadedBytes, 6);
+  assert.equal(source.downloads, 2);
+  assert.equal(responses, 2);
+  assert.equal(await fs.readFile(path.join(extractionPending, 'unconfirmed'), 'utf8'), 'keep unknown bytes');
+});
+
+test('storage version changes during capture preserve the last complete point', async t => {
+  const home = await fixture(t);
+  const first = await runStorage(home, revisionClient(), 0);
+  const changing = revisionClient({ versionAt: count => count < 5 ? 'rev-b' : 'rev-c' });
+  await assert.rejects(runStorage(home, changing, 1));
+  const index = await storageIndex(home);
+  assert.equal(index.lastComplete.id, first.verification.id);
+  assert.equal(index.lastFullStorage.at, storageDay(0));
+  const incomplete = index.points.find(point => !point.complete);
+  assert.ok(incomplete);
+  assert.equal(changing.downloads, 1);
+  const same = revisionClient({ files: { 'sample.txt': ['abc', 'rev-b'] } });
+  const resumed = await runStorage(home, same, 2, { resume: incomplete.id });
+  assert.deepEqual(resumed.resumed, [incomplete.id]);
+  assert.equal(same.downloads, 1);
+});
 async function fixture(t) {
   const temporaryRoot = await fs.realpath(os.tmpdir());
   const home = await fs.realpath(await fs.mkdtemp(path.join(temporaryRoot, 'backup-synthetic-')));
@@ -54,8 +457,8 @@ async function fixture(t) {
   });
   return home;
 }
-async function materialize(directory) {
-  const snapshot = await captureBackupSnapshot({ client: client(), schemaBytes, sink: async name => {
+async function materialize(directory, source) {
+  const snapshot = await captureBackupSnapshot({ client: client(), schemaBytes, ...source, sink: async name => {
     const file = path.join(directory, name);
     await fs.mkdir(path.dirname(file), { recursive: true });
     const handle = await fs.open(file, 'wx');
@@ -63,10 +466,10 @@ async function materialize(directory) {
   } });
   return snapshot;
 }
-async function incompleteFixture(t, change = async () => {}) {
+async function incompleteFixture(t, change = async () => {}, source) {
   const home = await fixture(t), id = 'point-' + randomUUID(), directory = path.join(home, 'backups', id);
   await fs.mkdir(directory, { recursive: true });
-  const snapshot = await materialize(directory);
+  const snapshot = await materialize(directory, source);
   await fs.rm(path.join(directory, snapshot.manifest.objects[0].file));
   const point = { id, originalName: id, directory, legacy: false, complete: false, at: day, reason: 'routine',
     format: 'backup-v2+zip-v1', contentFingerprint: snapshot.contentFingerprint, schemaHash: hash(schemaBytes),
@@ -131,6 +534,29 @@ test('page size accepts only integers 1 through 1000', () => {
   assert.equal(parsePageSize(), 250);
   for (const value of ['0', '1001', '1.5', '-1', 'NaN', '']) assert.throws(() => parsePageSize(value));
   assert.equal(parsePageSize('1'), 1);
+});
+
+test('storage versions distinguish same-size replacements and identify uncertain records', async () => {
+  const object = { bucket: 'sample', key: 'folder/file.txt', metadata: { id: 'object-one', metadata: { size: 3 } } };
+  const key = JSON.stringify([object.bucket, object.key]);
+  const listing = { objects: [object] };
+  let information = { id: 'object-one', size: 3, version: 'rev-a' };
+  const service = { storage: { from(bucket) {
+    assert.equal(bucket, object.bucket);
+    return { async info(name) { assert.equal(name, object.key); return { data: information }; } };
+  } } };
+  assert.equal((await readStorageVersions(service, listing)).get(key), 'rev-a');
+  information = { ...information, version: 'rev-b' };
+  assert.equal((await readStorageVersions(service, listing)).get(key), 'rev-b');
+  information = { ...information, id: 'different-object' };
+  assert.equal((await readStorageVersions(service, listing)).get(key), null);
+  information = { ...information, id: 'object-one', size: 4 };
+  assert.equal((await readStorageVersions(service, listing)).get(key), null);
+  information = { ...information, size: 3, version: undefined };
+  assert.equal((await readStorageVersions(service, listing)).get(key), null);
+  const unavailable = { storage: { from() { return { async info() { return { error: { status: 503 } }; } }; } } };
+  assert.equal((await readStorageVersions(unavailable, listing)).get(key), null);
+  assert.equal((await readStorageVersions(client(), listing)).get(key), null);
 });
 test('snapshot freshly downloads storage, includes bucket settings and rereads rows', async () => {
   const live = client();
