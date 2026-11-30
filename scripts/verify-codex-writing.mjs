@@ -255,3 +255,56 @@ test('a consultant follow-up may reuse a date from the saved user question, whil
     await createAiWorker({store:fx.store,client:fx.client,handlerFor:()=>handler,clock:fx.clock,startedAt:0}).run();assert.equal(fx.rows.get(job.id).state,role==='user'?'SUCCEEDED':'FAILED');
   }
 });
+
+test('consultant retains a checked answer and marks a gap when a model item adds an unsupported date',async()=>{
+ const handler=consultants.createConsultantHandler({load:async()=>({project:{id:projectId,name:'פרויקט'},sources:[{
+   sourceId:'S1',documentId:'protocol',title:'פרוטוקול.pdf',pageLabel:'17',quote:'הקבלן יגיש את המדידה בהמשך.',
+   basis:'DOCUMENT',status:'VERIFIED',manualNote:null,
+ }],unverified:[],omittedCount:0,money:{baseNet:null,variations:summarizeIndividualPricing([])}}),history:async()=>[]});
+ const accepted='הקבלן הודיע שימסור את המדידה, בעמוד 17. [S1]';
+ const check=await handler.execute({question:'מה ידוע על המדידה?'},{projectId,ownerId,generate:async()=>JSON.stringify({
+   body:accepted+'\n\nהתוכן התקבל ביום 18.11.2025. [S1]',sourceIds:['S1'],
+   unknowns:['מועד המסירה בפועל טעון בירור.','יש לברר את המסירה ביום 29.02.2027.'],nextActions:[],
+ })});
+ assert.ok(check.result.response.includes(accepted));
+ assert.ok(check.result.response.includes('מועד המסירה בפועל טעון בירור.'));
+ assert.match(check.result.response,/לא אומת/);
+ assert.doesNotMatch(check.result.response,/18\.11\.2025|29\.02\.2027/);
+ assert.deepEqual(check.result.sourceIds,['S1']);
+});
+
+test('a combined estimate and rate applicability question includes the verified calculation and authority answer',async()=>{
+ const quote='ראשית בודקים את מחיר היחידה בכתב הכמויות ובכפוף לאישור בכתב. סכום ההצעה 99,999 ₪.';
+ const handler=consultants.createConsultantHandler({load:async()=>({
+   project:{id:projectId,name:'פרויקט'},sources:[{...sources[0],sourceId:'S1',quote}],unverified:[],omittedCount:0,
+   money:{baseNet:null,variations:summarizeIndividualPricing([])},
+   estimates:[{title:'הצעת הקבלן',page:1,rows:[{itemCode:'12.08',description:'התקנה',quantity:2,unit:'מ׳',unitPrice:37.5,lineTotal:75}],subtotal:75,complete:true,vatBasis:null}],
+ }),history:async()=>[]});
+ const text='תחולת התעריף תלויה באישור בכתב. [S1]';
+ let generated=false;
+ const check=await handler.execute({question:'איך התקבל סכום התחשיב ומה אפשר לקבוע לגבי תחולת המחירים והתשלום?'},{
+  projectId,ownerId,generate:async()=>{generated=true;return JSON.stringify({
+   body:text+'\n\nהסכום לתשלום הוא 99,999 ₪. [S1]',sourceIds:['S1'],
+   unknowns:['יש לברר את תשלום 99,999 ₪.'],nextActions:[],
+  });},
+ });
+ assert.equal(generated,true);
+ assert.ok(check.result.response.includes(text));
+ assert.match(check.result.response,/75\.00 ₪/);
+ assert.doesNotMatch(check.result.response,/99,999/);
+ assert.match(check.result.response,/לא אומת/);
+});
+
+test('consultant leaves drawing values open and provides the known original review page',async()=>{
+ const title='Survey of outlet.pdf';
+ const handler=consultants.createConsultantHandler({load:async()=>({project:{id:projectId,name:'פרויקט'},
+   sources:[],unverified:[{documentId:'drawing',title,reason:title+' — הקריאה לא הושלמה',reviewPages:[1]}],
+   omittedCount:0,money:{baseNet:null,variations:summarizeIndividualPricing([])},
+ }),history:async()=>[]});
+ const check=await handler.execute({question:'מה הפרש הגבהים?'},{projectId,ownerId,generate:async()=>JSON.stringify({
+  body:'לא אומתה התאמה בין נקודת היציאה לתעלה.',sourceIds:[],unknowns:[],nextActions:[],
+ })});
+ assert.match(check.result.details,/Survey of outlet\.pdf · עמוד 1/);
+ assert.doesNotMatch(check.result.response,/גובה הוא/);
+ assert.deepEqual(check.result.sourceIds,[]);
+});

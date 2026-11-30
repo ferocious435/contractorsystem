@@ -262,3 +262,59 @@ test('cancellation_during_pixel_recheck_keeps_previous_checkpoint_for_next_attem
   assert.deepEqual(await cache.readProgress(scope,unit),stored);
  }finally{await fs.rm(dir,{recursive:true,force:true});}
 });
+
+function partialEstimateFixture() {
+ const {unit,base}=fixture(),view=base.views[0];
+ view.reading.text=view.confirmation.text='Printed estimate';
+ view.reading.uncertainties=['The independent diagram annotation is unclear'];
+ view.reading.tables=[[['סעיף','תיאור','יחידה','כמות','מחיר','סה"כ'],
+  ['12.100.2005','הכנה','מטר','2','15','30'],
+  ['12.123.456\n7','חפירה','מטר','3','14','42'],
+  ['12.300.4005','כיסוי','מטר','2','11','22'],
+  ['', 'סה"כ לתשלום', '', '', '', '94']]];
+ view.confirmation.tables=structuredClone(view.reading.tables);
+ view.confirmation.tables[0][2][0]='12.12.456\n7';
+ base.tables=structuredClone(view.reading.tables);
+ base.text=unitReadingLiteral(view.reading);base.textHash=view.textHash=digest(base.text);
+ view.confirmationHash=digest(unitReadingLiteral(view.confirmation));
+ return {unit,base};
+}
+
+test('a cropped estimate row resolves a printed code wrap without altering any agreed cell',()=>{
+ const {unit,base}=partialEstimateFixture();
+ const target=contracts.planFragmentTargets(unit,base).targets.find(t=>t.address.row===2);
+ assert.ok(target);
+ const row=base.tables[0][2],candidate=['12.123.4567',...row.slice(1)];
+ const {image,proof}=exampleProof(unit,base,target,candidate);
+ assert.ok(proofs.verifyFragmentProof(proof,scope,unit,base,target,image));
+ for(const bad of [
+  ['12.124.4567',...row.slice(1)],['12.123.4568',...row.slice(1)],
+  ['12.123.456 7',...row.slice(1)],['12.123.4567',...row.slice(1,3),'30',...row.slice(4)]
+ ]) {
+  const rejected=exampleProof(unit,base,target,bad);
+  assert.equal(proofs.verifyFragmentProof(rejected.proof,scope,unit,base,target,rejected.image),null);
+ }
+});
+
+test('a partially read estimate page can establish header and footer from the same enlarged table',()=>{
+ const {unit,base}=partialEstimateFixture();
+ const plan=contracts.planFragmentTargets(unit,base);
+ const context=plan.targets.find(t=>t.address.kind==='table-row'&&t.anchors.some(a=>a.address.row===0));
+ assert.deepEqual(context?.anchors.map(a=>a.address.row),[0,4]);
+ const row=base.tables[0][context.address.row];
+ const {image,proof}=exampleProof(unit,base,context,row);
+ assert.ok(proofs.verifyFragmentProof(proof,scope,unit,base,context,image));
+ const composed=proofs.composeFragmentReading(unit,base,[proof],scope);
+ assert.deepEqual(composed.views,base.views);
+ assert.equal(composed.complete,false);
+});
+
+
+test('all stable priced rows can be confirmed when the diagram leaves the page partial',()=>{
+ const {unit,base}=partialEstimateFixture(),view=base.views[0];
+ view.confirmation.tables=structuredClone(view.reading.tables);
+ view.confirmationHash=digest(unitReadingLiteral(view.confirmation));
+ const targets=contracts.planFragmentTargets(unit,base).targets.filter(target=>target.reason===contracts.ESTIMATE_CONTEXT_REASON);
+ assert.deepEqual(targets.map(target=>target.address.row),[1,2,3]);
+ assert.ok(targets.every(target=>target.anchors.map(anchor=>anchor.address.row).join(',')==='0,4'));
+});

@@ -19,6 +19,25 @@ export function hasSavedVisualReading(saved:DocumentSourceInput,sourceHash=saved
         &&object(reading.createdBy)&&typeof reading.createdBy.jobId==='string'&&reading.createdBy.rulesVersion===VISUAL_READING_RULES
         &&Number.isSafeInteger(reading.createdBy.profileRevision)&&(reading.createdBy.profileRevision as number)>0;
 }
+
+/** Physical page addresses for manual review. They attest to no content on the page. */
+export function getPdfReadingReviewPages(saved:OwnedSourceDocument):number[] {
+    const reading=json(saved).source_reading;
+    if(!(saved.storage_path?.trim()||saved.file_url?.trim())||!hasSavedVisualReading(saved)
+        ||!object(reading)||reading.format!=='PDF'||reading.complete!==false
+        ||!validReadingHash(reading.manifestHash)||!Array.isArray(reading.expectedUnits))return [];
+
+    const pages=new Map<number,boolean>();
+    for(const unit of reading.expectedUnits){
+        if(!object(unit)||unit.kind!=='PDF_PAGE'||!Array.isArray(unit.locations)||unit.locations.length!==1)continue;
+        const location=unit.locations[0];
+        if(!object(location)||Object.keys(location).length!==1||typeof location.page!=='number'
+            ||!Number.isSafeInteger(location.page)||location.page<1||unit.id!=='pdf:'+location.page)continue;
+        pages.set(location.page,!pages.has(location.page)&&unit.status==='REQUIRES_REVIEW');
+    }
+    return [...pages].filter(([,requiresReview])=>requiresReview).map(([page])=>page).sort((a,b)=>a-b);
+}
+
 export function readingAnalysisFingerprint(reading:unknown):string {
     const canonical=(value:unknown):unknown=>Array.isArray(value)?value.map(canonical):object(value)?Object.fromEntries(Object.keys(value).sort()
         .filter(key=>key!=='createdBy').map(key=>[key,canonical(value[key])])):value;

@@ -14,6 +14,7 @@ function terms(text: string): Set<string> {
     const result = meaningfulRetrievalTerms(writingRetrievalQuery(text));
     // Hebrew construct nouns: מדידת / מדידה. These are retrieval hints only.
     for (const term of result) if (/^[א-ת]{2,}דת$/u.test(term)) result.add(term.slice(0, -1) + 'ה');
+    if (/(?<![א-ת])(?:לחתום|חתו[םמה]|חתומי[םת]|חתימה|חתימת|נחת[םמה]|נחתמו|[בלת]?תוקף)(?![א-ת])/u.test(text)) result.add('documentauthority');
     return result;
 }
 function queryGroups(text: string): Set<string>[] {
@@ -60,9 +61,15 @@ function blocks(document: WritingTopicDocument): Range[] {
     const lines = [...document.text.matchAll(/[^\n]+/gu)], starts = new Set([0]);
     for (const [index, line] of lines.entries()) {
         const clean = line[0].replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, '').trim();
+        if (/^--\s*\d+\s+of\s+\d+\s*--$/u.test(clean)) {
+            starts.add(line.index);
+            starts.add(line.index + line[0].length);
+            continue;
+        }
         // A complete calendar date is never a contract section number here.
         if (/^\d{1,2}[/.]\d{1,2}[/.](?:\d{2}|\d{4})(?:\s|$)/u.test(clean)) continue;
-        const heading = /^#{1,6}\s+\S/u.test(clean) || clean.length <= 100 && !/^[•*-]/u.test(clean) && /[\p{L}][\s]*:$/u.test(clean)
+        const heading = /^#{1,6}\s+\S/u.test(clean) || /^•\s+\S.{0,70}?[ \t]+[-–—][ \t]+\S/u.test(clean)
+            || clean.length <= 100 && !/^[•*-]/u.test(clean) && /[\p{L}][\s]*:$/u.test(clean)
             // A numbered clause can occupy a long physical line after extraction.
             || /^\d{1,3}(?:\.\d{1,3})*[.)]?\s+\p{L}/u.test(clean);
         if (!heading) continue;

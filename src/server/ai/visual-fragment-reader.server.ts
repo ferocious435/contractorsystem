@@ -9,7 +9,7 @@ import {checkedReadingDirectory,readingUnitInputHash} from './visual-reading-cac
 import {sameReadingRuntimePath} from './reading-runtime-path.server';
 import {attemptReadings,canonicalFragmentJson,composeFragmentReading,fragmentBaseHash,preservesAgreedContent,uncertainCorrection,verifyFragmentProof,verifyStoredFragmentProof,verifyPositionedImage} from './visual-fragment-proof.server';
 import {findPositionedDifference,confirmPositionedReading,matchingPrintedWitnesses} from '@/server/documents/pdf-positioned-text.server';
-import {FRAGMENT_LIMIT,fragmentAddressKey,fragmentBlocks,fragmentResponseSchema,fragmentValuesEqual,planFragmentTargets,
+import {ESTIMATE_CONTEXT_REASON,FRAGMENT_LIMIT,fragmentAddressKey,fragmentBlocks,fragmentResponseSchema,fragmentValuesEqual,planFragmentTargets,
     type FragmentRenderer,type FragmentProof,type FragmentLocator,type FragmentAttempt,type FragmentTarget,type PositionedLine} from '@/utils/visual-fragment-contracts';
 import {validReadingRect,type ReadingScope,type ReadingUnit,type Rect,type RenderedView,type VerifiedUnit} from '@/utils/visual-source-reading';
 
@@ -38,7 +38,11 @@ export async function readTargetedFragments({unit,saved,scope,execution,render,o
         const checked=verifyStoredFragmentProof(proof,scope,unit,saved,target);if(!checked)continue;
         const image=await render(unit,proof.rect);await execution.checkActive();if(image&&verifyFragmentProof(proof,scope,unit,saved,target,image)&&await verifyPositionedImage(proof,unit,render,saved))accepted.push(checked);
     }
-    let pending=plan.targets.filter(t=>!accepted.some(p=>p.target.id===t.id)).slice(0,FRAGMENT_LIMIT);
+    const remaining=plan.targets.filter(t=>!accepted.some(p=>p.target.id===t.id));
+    const estimateTables=new Set(plan.targets.flatMap(target=>
+        target.reason===ESTIMATE_CONTEXT_REASON&&target.address.kind==='table-row'?[target.address.table]:[]));
+    const preferred=remaining.filter(target=>target.address.kind==='table-row'&&estimateTables.has(target.address.table)).slice(0,2);
+    let pending=[...preferred,...remaining.filter(target=>!preferred.includes(target))].slice(0,FRAGMENT_LIMIT);
     let result=assemble();
     // Publish only the subset whose source pixels were just re-rendered.
     if(saved.composition)await onCheckpoint(result);
@@ -124,11 +128,14 @@ export async function readTargetedFragments({unit,saved,scope,execution,render,o
             const rect=regions.get(target.id);if(!rect)continue;
             await execution.checkActive();const image=await render(unit,rect);await execution.checkActive();
             if(!image){failures.push('Fragment check failed: original region could not be enlarged');continue;}
-            const metadata={targetId:target.id,unitId:unit.id,address:target.address,anchors:target.anchors};
+            const anchors=target.anchors.map(({id,address})=>({id,address}));
+            const expectedCellCount=target.address.kind==='table-row'?saved.tables[target.address.table]?.[target.address.row]?.length:undefined;
+            const metadata={targetId:target.id,unitId:unit.id,address:target.address,anchors,expectedCellCount};
             const text = [
                 rules,
                 mixedScriptTranscription,
-                'Independently read the single target block between/next to the named context blocks. Return the target and both complete context blocks in their physical source order. Use the targetId as the target block id, and the supplied ids for its two anchors. A table value is the entire physical left-to-right row with every empty cell; a text value is one complete line. Do not invent missing blocks or change a number to fit context. This request contains no proposed target answer.',
+                'Independently read the single target block between/next to the named context blocks. Return the target and both complete context blocks in their physical source order. Use the targetId as the target block id, and the supplied ids for its two anchors. A table value is the entire physical left-to-right row with every empty cell; a text value is one complete line. Do not invent missing blocks or change a number to fit context. Addresses are positions on the original page. Read the target and both context blocks from the image; if you cannot map a block unambiguously, state the uncertainty.',
+                expectedCellCount===undefined?'':`Return exactly ${expectedCellCount} cells for each table row. Include an empty string for every blank trailing column, even if the footer cells are visually merged. Read text within a cell continuously across display wrapping. Remove the break inside a wrapped word or code and use a single space between words. Keep all printed digits, letters and punctuation. Do not write escaped line breaks.`,
                 'FRAGMENT TASK: '+JSON.stringify(metadata),
             ].join('\n');
             const raw:string[]=[],observationId=randomUUID();
@@ -146,7 +153,7 @@ export async function readTargetedFragments({unit,saved,scope,execution,render,o
             await execution.checkActive();await onCheckpoint(result);await execution.checkActive();
         }
         result=assemble();
-        if(failures.length&&!result.complete){result.uncertainties=[...new Set([...result.uncertainties,...failures])];result.composition!.issues=[...new Set([...result.composition!.issues,...failures])];}
+        if(failures.length&&result.composition?.pending.length){result.uncertainties=[...new Set([...result.uncertainties,...failures])];result.composition.issues=[...new Set([...result.composition.issues,...failures])];}
         return result;
     }finally{
         const actual=await realpath(directory),actualJob=await realpath(job);

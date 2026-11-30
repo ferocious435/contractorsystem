@@ -1,16 +1,17 @@
 import type {SupabaseClient} from '@supabase/supabase-js';
-import {assessDocumentSourceReadiness} from './document-source-readiness';
+import {assessDocumentSourceReadiness,DOCX_READING_VERSION} from './document-source-readiness';
 import {selectContractContext,contractRetrievalWeights,meaningfulRetrievalTerms} from './contract-context-selection';
 import {getPreferredProjectAmount,isTrustedBaseContractRow,type LedgerLikeRow} from './project-financials';
 import {summarizeIndividualPricing,type IndividualPricingSummary} from './individual-pricing';
 import type {LetterSourceRef} from './letter-draft-types';
-import {writingRetrievalQuery} from './writing-context-query';
-import {getCurrentDocumentReading} from './document-reading-history';
-import type {ReadingLocation} from './visual-source-reading';
+import {asksForPricingAuthority,writingRetrievalQuery} from './writing-context-query';
+import {getCurrentDocumentReading,getPdfReadingReviewPages} from './document-reading-history';
+import {validReadingHash,type ReadingLocation} from './visual-source-reading';
 import {selectWritingTopicContext, type WritingTopicSelection} from './writing-topic-context';
 import {anchorSourceRange} from './radar-evidence-assessment';
 import {selectConsultantBoqRows,type ConsultantBoqDocument,type ConsultantBoqRow} from './consultant-boq';
 import {loadVerifiedEstimates,type SourcedEstimate} from '@/server/documents/verified-estimate-source.server';
+import {record} from '@/server/ai/contracts';
 export class ProjectWritingError extends Error {constructor(readonly code:string,readonly status:number,message:string){super(message);}}
 export async function ownedWritingProject(client: SupabaseClient, projectId: string, userId: string) {
     const {data, error} = await client.from('projects').select('*').eq('id', projectId).eq('contractor_id', userId).maybeSingle();
@@ -21,15 +22,35 @@ export async function ownedWritingProject(client: SupabaseClient, projectId: str
 export interface ProjectWritingContext {
     project: {id: string; name: string};
     sources: Array<LetterSourceRef & {sourceId: string}>;
-    unverified: Array<{documentId: string; title?: string | null; reason: string}>;
+    unverified: Array<{documentId: string; title?: string | null; reason: string; reviewPages?:number[]}>;
     money: {scope: 'PROJECT'; baseNet: number | null; variations: IndividualPricingSummary};
     omittedCount: number;
     boqRows?:ConsultantBoqRow[];
     estimates?:SourcedEstimate[];
     visualContext?:Array<{documentId:string;title:string|null;textHash:string;description:string;location:ReadingLocation}>;
+    sharedEmbeddedImages?:Array<Array<{documentId:string;title:string;anchor:string}>>;
 }
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 type WritingDocument = ConsultantBoqDocument;
+
+function findSharedEmbeddedImages(documents:readonly WritingDocument[]):NonNullable<ProjectWritingContext['sharedEmbeddedImages']> {
+    const groups=new Map<string,Map<string,{documentId:string;title:string;anchor:string}>>();
+    for(const document of documents){
+        const reading=record(document.parsed_json)?document.parsed_json.source_reading:null;
+        if(!document.title?.toLowerCase().endsWith('.docx')||!document.storage_path
+            ||!record(reading)||reading.version!==DOCX_READING_VERSION||!validReadingHash(document.content_hash)
+            ||reading.sourceHash!==document.content_hash||!Array.isArray(reading.images)
+            ||reading.images.length!==reading.expectedImageReferences)continue;
+        for(const image of reading.images){
+            if(!record(image)||!validReadingHash(image.sha256)||typeof image.anchor!=='string'
+                ||!image.anchor.startsWith('word/document.xml#')||image.part!=='word/document.xml')continue;
+            const group=groups.get(image.sha256)??new Map();
+            if(!group.has(document.id))group.set(document.id,{documentId:document.id,title:document.title,anchor:image.anchor});
+            groups.set(image.sha256,group);
+        }
+    }
+    return Array.from(groups.values()).filter(group=>group.size>1).slice(0,8).map(group=>Array.from(group.values()).slice(0,8));
+}
 export async function savedProjectDocuments(client: SupabaseClient, projectId: string): Promise<WritingDocument[]> {
     const result: WritingDocument[] = []; let expected: number | null = null;
     for (let start = 0; ; start += 1000) {
@@ -87,7 +108,9 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
         text: current.get(document.id)!.text, textHash: current.get(document.id)!.textHash})) : [];
     const topic = options.includeTopicHistory ? selectWritingTopicContext(topicDocuments, question) : null;
     const previousTopic = options.includeTopicHistory && previousQuestion.trim() ? selectWritingTopicContext(topicDocuments, previousQuestion) : null;
-    for (const warning of [...topic?.warnings || [], ...previousTopic?.warnings || []]) {
+    const pricingTopic=options.includeTopicHistory&&asksForPricingAuthority(question)
+        ? selectWritingTopicContext(topicDocuments,'מחירון תעריף תמורה מחירי יחידות פקודת שינויים'):null;
+    for (const warning of [...topic?.warnings || [], ...previousTopic?.warnings || [], ...pricingTopic?.warnings || []]) {
         const document = documents.find(document => document.id === warning.documentId);
         unverified.push({...warning, title: document?.title || null, reason: (document?.title ? document.title + ' — ' : '') + warning.reason});
     }
@@ -96,7 +119,9 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
         const label = document.title ? document.title + ' — ' : '';
         if (!readiness.canCompare) {
             const reasons = {UNREADABLE: 'לא נקרא תוכן מהימן', EXTRACTION_INCOMPLETE: 'קריאת המקור לא הושלמה', DRAFT: 'מסמך מסומן כטיוטה', FRAGMENT: 'המקור מסומן כקטע בלבד'};
-            unverified.push({documentId: document.id, title: document.title || null, reason: label + (reasons[readiness.status as keyof typeof reasons] || 'מצב המקור דורש בדיקה')}); return [];
+            const reviewPages=options.includeTopicHistory?getPdfReadingReviewPages(document):[];
+            unverified.push({documentId: document.id, title: document.title || null, reason: label + (reasons[readiness.status as keyof typeof reasons] || 'מצב המקור דורש בדיקה'),
+                ...(reviewPages.length?{reviewPages}:{})}); return [];
         }
         let limited = false;
         const excerpts = queries.flatMap(({query, weights}, priority) => {
@@ -111,7 +136,7 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
         const document = readable.find(document => document.id === source.documentId);
         return document ? [{document, anchor: anchorSourceRange({...document, extracted_text: current.get(document.id)!.text}, source.anchor.start, source.anchor.end)}] : [];
     });
-    const topicCandidates = topicCandidatesFor(topic), previousTopicCandidates = topicCandidatesFor(previousTopic);
+    const topicCandidates = [...topicCandidatesFor(topic),...topicCandidatesFor(pricingTopic)], previousTopicCandidates = topicCandidatesFor(previousTopic);
     const allTopicCandidates = [...topicCandidates, ...previousTopicCandidates];
     const boqRows = options.includeTopicHistory ? selectConsultantBoqRows(documents.map(document=>({...document,
         extracted_text:current.get(document.id)!.text,extracted_text_hash:current.get(document.id)!.textHash})),question,
@@ -161,7 +186,10 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
         .some(amount => amount !== null && (!Number.isFinite(amount) || !Number.isSafeInteger(Math.round(amount * 100))))) {
         throw new ProjectWritingError('LOCAL_CONTEXT_INCOMPLETE', 503, 'סכום הפרויקט גדול מטווח הדיוק הכספי שניתן לאמת. יש לבדוק את הנתונים השמורים.');
     }
+    const sharedEmbeddedImages=options.includeTopicHistory?findSharedEmbeddedImages(documents.filter(document=>queries.some(({query,weights})=>
+        selectContractContext({id:document.id,extracted_text:current.get(document.id)!.text},query,2400,weights).source_anchors.length>0))):[];
     return {project: {id: projectId, name: typeof project.name === 'string' ? project.name : ''}, sources, unverified,
+        ...(sharedEmbeddedImages.length?{sharedEmbeddedImages}:{}),
         ...(estimates.length?{estimates}:{}),
         money: {scope: 'PROJECT', baseNet, variations},visualContext,
         ...(options.includeTopicHistory?{boqRows:boqRows.filter(row=>sources.some(source=>source.documentId===row.documentId&&source.quote?.includes(row.quote)))}:{}),

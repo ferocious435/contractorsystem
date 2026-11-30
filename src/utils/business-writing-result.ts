@@ -3,7 +3,7 @@ import {isLetterDraftSnapshot} from './letter-snapshot';
 import type {LetterDraftSnapshot,LetterSourceRef} from './letter-draft-types';
 import {unverifiedWritingNumbers,maskKnownWritingDates} from './writing-number-evidence';
 export interface WritingFacts {kind:'letter'|'consultant';projectName:string;userText:string;sources:Array<LetterSourceRef&{sourceId:string}>;unverifiedSourceLabels?:string[];payload?:Record<string,unknown>;}
-export interface WritingResult {body:string;sourceIds:string[];unknowns?:string[];nextActions?:string[];}
+export interface WritingResult {body:string;sourceIds:string[];unknowns?:string[];nextActions?:string[];hasUnverifiedFacts?:true;}
 const invalid=(code='AI_WRITING_INVALID')=>new BusinessAiError(code,'התשובה כוללת פרט שלא אומת. הטקסט הקודם נשמר.',422);
 const SOURCE_MARKER=/(?<![\p{L}\p{N}_])S\d+(?![\p{L}\p{N}_])/gu;
 const isSourceMarker=(text:string,start:number)=>!/(?:סעיף|סעיפים|תת[ -]?סעיף|פרק|קוד|מק["״']?ט|clause|section|code|item)\s*(?:מס[.'״]?\s*)?$/iu.test(text.slice(Math.max(0,start-48),start));
@@ -21,7 +21,7 @@ function hasFactualReferenceContext(text:string,start:number,end:number):boolean
 }
 function maskConsultantSourceReferences(text:string,facts:WritingFacts,selected:readonly string[]):string {
     if(facts.kind!=='consultant')return text;
-    return text.split(/(\n\s*\n)/u).map(paragraph=>{
+    return text.split(/(\n[ \t]*\n|\n(?=[ \t]*[•*-][ \t]))/u).map(paragraph=>{
         const cited=new Set(sourceMarkers(paragraph));
         const sources=facts.sources.filter(source=>selected.includes(source.sourceId)&&cited.has(source.sourceId)
             &&source.basis==='DOCUMENT'&&source.status==='VERIFIED'&&source.documentId&&source.quote);
@@ -46,7 +46,7 @@ function maskConsultantSourceReferences(text:string,facts:WritingFacts,selected:
             (reference,list:string,start:number)=>{
                 const after=pageText.slice(start+reference.length).normalize('NFKC');
                 if([...list.matchAll(/[1-9]\d*/gu)].some(match=>!pages.has(match[0]))
-                    ||/^[\p{L}\p{N}_/:\-\u2010-\u2015]|^[.,]\s*\p{N}/u.test(after)
+                    ||/^[\p{L}\p{N}_/\-\u2010-\u2015]|^[.,:]\s*\p{N}/u.test(after)
                     ||/^\s*(?:ו?עד|to|through)\s*[−-]?\p{N}/iu.test(after)
                     ||hasFactualReferenceContext(pageText,start,start+reference.length))return reference;
                 return ' [source page] ';
@@ -72,16 +72,37 @@ function checkedBody(value:unknown,facts:WritingFacts,selected:readonly string[]
     for(const match of value.matchAll(/(?:^|\s)["“«]([^"”»\n]+)["”»](?=\s|[.,;:!?]|$)/gu))if(!facts.sources.some(source=>source.quote?.includes(match[1])))throw invalid('AI_QUOTE_UNVERIFIED');
     return value.trim();
 }
-export function validateWritingResult(raw:string,facts:WritingFacts,snapshot?:LetterDraftSnapshot):JsonValue {
+export function validateWritingResult(raw:string,facts:WritingFacts,snapshot?:LetterDraftSnapshot,options:{keepVerifiedConsultantText?:boolean}={}):JsonValue {
     let value:unknown;try{value=JSON.parse(raw);}catch{throw invalid();}
     const keys=facts.kind==='letter'?['body','sourceIds']:['body','sourceIds','unknowns','nextActions'];
     if(!record(value)||Object.keys(value).some(key=>!keys.includes(key))||!keys.every(key=>Object.hasOwn(value,key)))throw invalid();
     if(snapshot&&!isLetterDraftSnapshot(snapshot))throw invalid();
     const allowed=new Set(facts.sources.map(source=>source.sourceId));
     if(!Array.isArray(value.sourceIds)||value.sourceIds.some(id=>typeof id!=='string'||!allowed.has(id))||new Set(value.sourceIds).size!==value.sourceIds.length)throw invalid('AI_SOURCE_UNVERIFIED');
-    const result:WritingResult={body:checkedBody(value.body,facts,value.sourceIds),sourceIds:value.sourceIds};
-    if(facts.kind==='consultant')for(const key of ['unknowns','nextActions'] as const){if(!Array.isArray(value[key])||value[key].length>20)throw invalid();result[key]=value[key].map(text=>checkedBody(text,facts,result.sourceIds));}
+    const selected: string[]=value.sourceIds;
+    let omittedCode:string|undefined;
+    const verify=(text:unknown,allowOmission:boolean):string|null=>{
+        try{return checkedBody(text,facts,selected);}
+        catch(error){
+            if(!allowOmission||!(error instanceof BusinessAiError)||!['AI_FACT_UNVERIFIED','AI_AMOUNT_UNVERIFIED'].includes(error.code))throw error;
+            omittedCode??=error.code;
+            return null;
+        }
+    };
+    const recover=facts.kind==='consultant'&&options.keepVerifiedConsultantText===true;
+    let body=verify(value.body,recover);
+    if(body===null&&typeof value.body==='string'){
+        const paragraphs=value.body.split(/\n(?:[ \t]*\n)+/u).filter(part=>part.trim());
+        body=paragraphs.map(part=>verify(part,true)).filter(part=>part!==null).join('\n\n');
+    }
+    if(!body)throw invalid(omittedCode);
+    const result:WritingResult={body,sourceIds:selected};
+    if(facts.kind==='consultant')for(const key of ['unknowns','nextActions'] as const){
+        if(!Array.isArray(value[key])||value[key].length>20)throw invalid();
+        result[key]=value[key].map(part=>verify(part,recover)).filter(part=>part!==null);
+    }
     if([result.body,...result.unknowns||[],...result.nextActions||[]].some(text=>sourceMarkers(text).some(id=>!result.sourceIds.includes(id))))throw invalid('AI_SOURCE_UNVERIFIED');
+    if(omittedCode)result.hasUnverifiedFacts=true;
     return result as unknown as JsonValue;
 }
 const money=(value:number)=>value.toFixed(2)+' ₪';

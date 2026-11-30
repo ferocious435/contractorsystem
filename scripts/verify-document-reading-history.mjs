@@ -127,3 +127,36 @@ test('a_quote_matching_two_different_readings_requires_a_version',()=>{
  assert.equal(call('resolveReadingVersion',doc,{quote:literal}),null);
  assert.equal(call('resolveReadingVersion',doc,{quote:literal,textHash:digest(literal)}).text,literal);
 });
+
+const partialPdf = () => {
+ const document=sourceDocument({storage_path:'owner/project/synthetic.pdf',ocr_status:'REQUIRES_REVIEW'});
+ const reading=document.parsed_json.source_reading;
+ reading.complete=false;
+ reading.expectedUnits[0].status='REQUIRES_REVIEW';
+ return {document,reading};
+};
+test('locates physical PDF pages requiring review without exposing their contents',()=>{
+ const {document,reading}=partialPdf();
+ reading.expectedUnits.push({...reading.expectedUnits[0],id:'pdf:2',locations:[{page:2}],status:'READ'});
+ assert.deepEqual(call('getPdfReadingReviewPages',document),[1]);
+});
+test('review addresses require a matching saved file and current server reading',()=>{
+ for(const invalidate of [
+  document=>{document.storage_path=null;},
+  document=>{document.content_hash=null;},
+  document=>{document.content_hash='9'.repeat(64);},
+  document=>{document.extracted_text_hash='9'.repeat(64);},
+  (_document,reading)=>{reading.manifestHash='invalid';},
+  (_document,reading)=>{reading.createdBy.profileRevision=0;},
+  (_document,reading)=>{reading.format='MSG';},
+ ]){
+  const {document,reading}=partialPdf();
+  invalidate(document,reading);
+  assert.deepEqual(call('getPdfReadingReviewPages',document),[]);
+ }
+});
+test('an ambiguous PDF page number is excluded',()=>{
+ const {document,reading}=partialPdf();
+ reading.expectedUnits.push({...reading.expectedUnits[0],status:'READ'});
+ assert.deepEqual(call('getPdfReadingReviewPages',document),[]);
+});

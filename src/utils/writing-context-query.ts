@@ -1,6 +1,10 @@
 // Retrieval hints only. Transliterating an acronym never verifies its meaning,
 // the applicability of a document, or the authority of an instruction.
 const latin:Record<string,string>={'א':'a','ב':'b','ג':'g','ד':'d','ה':'h','ו':'v','ז':'z','ח':'h','ט':'t','י':'y','כ':'k','ך':'k','ל':'l','מ':'m','ם':'m','נ':'n','ן':'n','ס':'s','ע':'a','פ':'p','ף':'p','צ':'ts','ץ':'ts','ק':'k','ר':'r','ש':'sh','ת':'t'};
+export function asksForPricingAuthority(question:string):boolean {
+    return /תנאי\s+(?:ה?תשלום|ה?חוזה)|(?:אישור|הוראה)\s+(?:סופי|כתוב[ה]?)|פרק\s+\d|תחולת\s+(?:ה?מחיר(?:ים|ון)?|ה?תערי[ףפ]ים?|ה?תעריף)|(?:איזה|בחירת)\s+מחירון|payment\s+terms|contract\s+conditions|(?:rate|price)\s+applicability|условия\s+(?:оплаты|договора)|применимост[ьи]\s+расцен/u.test(question.toLowerCase());
+}
+
 export function writingRetrievalQuery(question:string):string{
     const hints=new Set<string>();
     for(const match of question.matchAll(/([א-ת]{1,5})[״"׳']([א-ת]{1,3})/gu)){

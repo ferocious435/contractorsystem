@@ -22,7 +22,14 @@ function harness(f,change=()=>{}){
 test('confirmation_is_blind',async()=>temporary(async()=>{
  const f=await fragmentReadingFixture(),h=harness(f),result=await read(h.args);
  assert.equal(result.complete,true);assert.equal(h.inputs.length,3);assert.equal(h.checkpoints.length,1);assert.deepEqual(result.views,f.base.views);
- for(const input of h.inputs.slice(1)){assert.ok(!input.text.includes('כ570'));assert.ok(!input.text.includes('570'));assert.equal(input.images.length,1);}
+ for(const input of h.inputs.slice(1)){
+  assert.ok(!input.text.includes('כ570'));
+  assert.ok(!input.text.includes('570'));
+  assert.equal(input.images.length,1);
+  const metadata=JSON.parse(input.text.split('\nFRAGMENT TASK: ')[1]);
+  assert.deepEqual(metadata.anchors,h.targets[0].anchors.map(({id,address})=>({id,address})));
+  assert.equal(metadata.expectedCellCount,4);
+ }
  assert.equal(h.inputs[1].text,h.inputs[2].text,'Neither independent read sees the other answer');assert.equal(result.composition.proofs[0].raw.length,2);
  assert.equal(typeof result.composition.proofs[0].locator?.raw,'string','Keep the original coordinate search as provenance, not as a reading');
  assert.deepEqual(result.tables[0][2],['מקטע 0','כ570','מטר','']);

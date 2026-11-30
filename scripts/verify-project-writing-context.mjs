@@ -192,3 +192,33 @@ if(process.env.CONSULTANT_BOQ_FIXTURES){
   }
  });
 }
+
+test('annex authority questions retain a short signing instruction on its own physical page',async()=>{
+ const instruction='•\tקידוח בדחיקה\t-\tהקבלן נדרש היה לחתום על נספח ההסכם ולהגיש ניתוח מחיר עד ליום\n22.05.2025. עד להשלמת הדרישות לא תאושר העבודה.';
+ const text='פרוטוקול\n24.06.25\n\n-- 1 of 3 --\n\n'+('בדיקות תשתית ואטימות ישנות.\n'.repeat(115))+instruction+
+  '\n•\tצילומי מצלמות\t-\tבדיקה כללית.\n\n-- 2 of 3 --\n\nעדכון רחוב ספיר ושיטה לדיון.\n\n-- 3 of 3 --';
+ const minutes={...doc('protocol',text,'פרוטוקול.pdf'),parsed_json:{source_reading:{version:'page-coverage-v1',
+   complete:true,totalPages:3,unreadablePages:[],readPages:[1,2,3]}}};
+ const query='איזו שיטה להנחת קו הביוב הוצעה ברחוב ספיר, ובאיזה מסמך יש אישור שהגרסה הזאת של נספח החוזה נכנסה לתוקף?';
+ const context=await loadProjectWritingContext(clientFor([minutes]),project,owner,query,'',{includeTopicHistory:true});
+ assert.ok(context.sources.some(item=>item.documentId===minutes.id&&item.pageLabel==='2'&&item.quote?.includes(instruction)));
+});
+
+test('related annexes can expose a matching embedded image without promoting partial document text',async()=>{
+ const imageHash=digest('embedded technical image');
+ const otherHash=digest('another technical image');
+ function annex(id,hashAlias,content){
+  const sourceHash=digest(id);
+  return {...doc(id,'נספח שינוי שיטת קידוח להנחת קו הביוב ברחוב ספיר.',id+'.docx'),
+   content_hash:sourceHash,storage_path:'contract/'+id+'.docx',ocr_status:'REQUIRES_REVIEW',
+   parsed_json:{source_reading:{version:'docx-image-coverage-v1',sourceHash:content??sourceHash,complete:false,expectedImageReferences:1,images:[
+    {anchor:'word/document.xml#rId2:1',part:'word/document.xml',mediaName:'word/media/image1.png',paragraph:3,sha256:hashAlias,status:'REQUIRES_REVIEW'},
+   ]}}};
+ }
+ const inputs=[annex('earlier',imageHash),annex('revised',imageHash),annex('different',otherHash),annex('obsolete',imageHash,digest('old bytes'))];
+ const query='מה הוצע להנחת קו הביוב ברחוב ספיר ומה תוקף נספח החוזה?';
+ const context=await loadProjectWritingContext(clientFor(inputs),project,owner,query,'',{includeTopicHistory:true});
+ assert.deepEqual(context.sharedEmbeddedImages?.flatMap(group=>group.map(item=>item.title)).sort(),['earlier.docx','revised.docx']);
+ assert.deepEqual(context.sources,[]);
+ assert.ok(context.unverified.some(item=>item.documentId==='revised'));
+});

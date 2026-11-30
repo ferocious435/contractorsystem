@@ -58,8 +58,9 @@ function execution(f,{jobId='eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',value,unclear
   if(input.outputSchema.properties.regions){calls.locator++;const data=JSON.parse(input.text.split('\nLOCATOR TASK: ')[1]);return JSON.stringify({regions:data.targets.map(t=>({targetId:t.id,rect:{x:0.02,y:0.1,width:0.96,height:0.7}})),unlocated:[]});}
   calls.fragment++;if(calls.fragment===failFragmentAt)throw Error('Synthetic transport interruption');
   const data=JSON.parse(input.text.split('\nFRAGMENT TASK: ')[1]),a=data.address;
-  const targetValue=structuredClone(a.kind==='line'?f.base.views[0].reading.text.split('\n')[a.line]:f.base.tables[a.table][a.row]);if(value&&Array.isArray(targetValue))targetValue[1]=value;
-  const blocks=[...data.anchors.map(v=>({id:v.id,address:v.address,value:v.value})),{id:data.targetId,address:a,value:targetValue}].sort((x,y)=>(x.address.kind==='line'?x.address.line:x.address.row)-(y.address.kind==='line'?y.address.line:y.address.row)).map(({id,value})=>({id,value}));
+  const readAt=address=>structuredClone(address.kind==='line'?f.base.views[0].reading.text.split('\n')[address.line]:f.base.tables[address.table][address.row]);
+  const targetValue=readAt(a);if(value&&Array.isArray(targetValue))targetValue[1]=value;
+  const blocks=[...data.anchors.map(({id,address})=>({id,address,value:readAt(address)})),{id:data.targetId,address:a,value:targetValue}].sort((x,y)=>(x.address.kind==='line'?x.address.line:x.address.row)-(y.address.kind==='line'?y.address.line:y.address.row)).map(({id,value})=>({id,value}));
   return JSON.stringify({targetId:data.targetId,blocks,uncertainties:[]});
  }};return {api,calls,progress,inputs};
 }

@@ -4,8 +4,9 @@ import {record,validUuid} from './contracts';
 import {readingUnitInputHash,retainedReadingUnit,unitReadingLiteral} from './visual-reading-cache.server';
 import {validReadingRect,validReadingHash,type ReadingScope,type ReadingUnit,type RenderedView,type VerifiedUnit} from '@/utils/visual-source-reading';
 import {normalizeReadingTypography} from '@/utils/visual-source-response';
+import {readEstimateItemCode} from '@/utils/verified-estimate';
 import {findPositionedDifference,confirmPositionedReading,matchingPrintedWitnesses} from '@/server/documents/pdf-positioned-text.server';
-import {alignFragmentLines,fragmentAddressKey,fragmentBlocks,fragmentValuesEqual,planFragmentTargets,primaryFragmentReading,uncertaintyQuote,quoteOccurrences,
+import {agreedEstimateHeader,alignFragmentLines,ESTIMATE_CONTEXT_REASON,fragmentAddressKey,fragmentBlocks,fragmentValuesEqual,planFragmentTargets,primaryFragmentReading,uncertaintyQuote,quoteOccurrences,
     type FragmentProof,type FragmentResponse,type FragmentTarget,type FragmentValue,type FragmentRenderer} from '@/utils/visual-fragment-contracts';
 
 const digest=(value:string|Uint8Array)=>createHash('sha256').update(value).digest('hex');
@@ -71,12 +72,24 @@ function preservesAgreedText(chosen:string,source:string[]):boolean {
     }else if(!values.includes(value))return false;
     return true;
 }
-export function preservesAgreedContent(chosen:FragmentValue,base:VerifiedUnit,target:FragmentTarget,unit:ReadingUnit):boolean {
+export function preservesAgreedContent(chosen:FragmentValue,base:VerifiedUnit,target:FragmentTarget,unit:ReadingUnit, allowCodeWrap=false):boolean {
     const primary=primaryFragmentReading(unit,base);
-    const values=base.views.flatMap(p=>[p.reading,...(p.confirmation?[p.confirmation]:[])]).map(r=>target.address.kind==='line'&&primary&&r.text.split(/\r?\n/u).length!==primary.text.split(/\r?\n/u).length
+    const readings=base.views.flatMap(p=>[p.reading,...(p.confirmation?[p.confirmation]:[])]);
+    const values=readings.map(r=>target.address.kind==='line'&&primary&&r.text.split(/\r?\n/u).length!==primary.text.split(/\r?\n/u).length
         ?alignFragmentLines(primary.text,r.text).lines[target.address.line]??undefined:fragmentBlocks(r).find(b=>fragmentAddressKey(b.address)===fragmentAddressKey(target.address))?.value);
     if(typeof chosen==='string')return values.every(v=>typeof v==='string')&&preservesAgreedText(chosen,values as string[]);
-    return values.every(v=>Array.isArray(v)&&v.length===chosen.length)&&chosen.every((cell,i)=>preservesAgreedText(cell,(values as string[][]).map(row=>row[i])));
+    if (!values.every(v => Array.isArray(v) && v.length === chosen.length)) return false;
+    const header = allowCodeWrap && primary && target.address.kind === 'table-row'
+        ? agreedEstimateHeader(primary.tables, target.address.table, readings) : null;
+    return chosen.every((cell, i) => {
+        const observed = (values as string[][]).map(row => row[i]);
+        if (header && target.address.kind === 'table-row' && target.address.row > header.row &&
+            i === header.columns.item && observed.some(value => /\d[ \t]*\r?\n[ \t]*\d/u.test(value))) {
+            const code = readEstimateItemCode(cell);
+            return code !== null && observed.some(value => readEstimateItemCode(value) === code);
+        }
+        return preservesAgreedText(cell, observed);
+    });
 }
 /** Only a single explicitly uncertain word may change, with all other text and cells fixed. */
 export function uncertainCorrection(base:VerifiedUnit,unit:ReadingUnit,target:FragmentTarget,chosen:FragmentValue):FragmentValue|null {
@@ -170,7 +183,7 @@ export function verifyStoredFragmentProof(value:unknown,scope:ReadingScope,unit:
         const targetValue=fragmentBlocks(original).find(b=>fragmentAddressKey(b.address)===fragmentAddressKey(target.address))?.value;
         if(chosen===undefined||targetValue===undefined||canonicalFragmentJson(chosen)!==canonicalFragmentJson(value.value)
             ||typeof chosen!==typeof targetValue||Array.isArray(chosen)&&(!Array.isArray(targetValue)||chosen.length!==targetValue.length)
-            ||!correctionAccepted&&!preservesAgreedContent(chosen,base,target,unit))return null;
+            ||!correctionAccepted&&!preservesAgreedContent(chosen,base,target,unit,value.positioned===undefined))return null;
         return structuredClone(value) as unknown as FragmentProof;
     }catch{return null;}
 }
@@ -190,7 +203,10 @@ export function composeFragmentReading(unit:ReadingUnit,base:VerifiedUnit,proofs
     if(!reading)return {...structuredClone(base),complete:false,uncertainties:[...issues,'Fragment base reading is absent']};
     const assembled=structuredClone(reading),lines=assembled.text.split(/\r?\n/u);
     for(const proof of accepted){const a=proof.target.address;if(a.kind==='line')lines[a.line]=proof.value as string;else assembled.tables[a.table][a.row]=[...(proof.value as string[])];}
-    assembled.text=lines.join('\n');const text=unitReadingLiteral(assembled),pending=plan.targets.filter(t=>!seen.has(t.id));
+    assembled.text=lines.join('\n');const text=unitReadingLiteral(assembled);
+    // Extra estimate evidence is useful on a partial page but does not block
+    // page completion or change the required targets in a saved reading.
+    const pending=plan.targets.filter(t=>t.reason!==ESTIMATE_CONTEXT_REASON&&!seen.has(t.id));
     if(!text.trim()&&!base.visualDescription.trim())issues.push('Fragment reading has no source content');
     const uncertainties=[...new Set([...issues,...pending.map(t=>'Fragment pending: '+t.id)])];
     return {...structuredClone(base),text,textHash:digest(text),tables:assembled.tables,complete:uncertainties.length===0,uncertainties,

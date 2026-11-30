@@ -61,3 +61,17 @@ test('literal quotations still require the page reference to occur verbatim in t
 test('page metadata does not change letter fact validation',()=>{
  assert.throws(()=>validate({body:'ניתן לבדוק בעמוד 137 [S9].',sourceIds:['S9']},{...facts,kind:'letter'}),error=>error.code==='AI_FACT_UNVERIFIED');
 });
+
+test('a cited protocol page before a colon survives without borrowing a numeric suffix',()=>{
+ const raw=result('• בפרוטוקול, עמוד 137: הדיון נמשך. [S9]',{sourceIds:['S9']});
+ assert.deepEqual(validate(raw),raw);
+ for(const suffix of [':5',': 5',': 5 מטר']){
+  assert.throws(()=>validate(result('פרוטוקול, עמוד 137'+suffix+' [S9].',{sourceIds:['S9']})),error=>error.code==='AI_FACT_UNVERIFIED');
+ }
+});
+
+test('page references stay with the same list item',()=>{
+ const raw=result('ממצאים:\n• עמוד 137: נותר פתוח. [S9]\n• עמוד 138: נותר במעקב. [S11]',{sourceIds:['S9','S11']});
+ assert.deepEqual(validate(raw),raw);
+ assert.throws(()=>validate({...raw,body:raw.body.replace('עמוד 137','עמוד 138')}),error=>error.code==='AI_FACT_UNVERIFIED');
+});

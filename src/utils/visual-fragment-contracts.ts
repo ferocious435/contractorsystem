@@ -1,5 +1,6 @@
 import type {ReadingScope,ReadingUnit,Rect,RenderedView,UnitReading,VerifiedUnit} from './visual-source-reading';
 import {normalizeReadingTypography} from './visual-source-response';
+import {findEstimateColumns,readEstimateFooter,readEstimateItemCode} from './verified-estimate.ts';
 
 export type FragmentAddress={kind:'line';line:number}|{kind:'table-row';table:number;row:number};
 export type FragmentValue=string|string[];
@@ -48,6 +49,7 @@ export type FragmentRenderer=((unit:ReadingUnit,rect:Rect)=>Promise<RenderedView
     positionedLines?:(unit:ReadingUnit)=>Promise<PositionedLine[]>;
 };
 export const FRAGMENT_LIMIT=4;
+export const ESTIMATE_CONTEXT_REASON='Confirm the estimate header and printed total on an incomplete page';
 export const fragmentAddressKey=(a:FragmentAddress)=>a.kind==='line'?`line:${a.line}`:`table:${a.table}:row:${a.row}`;
 export function fragmentValuesEqual(a:FragmentValue,b:FragmentValue):boolean {
     if(typeof a==='string'||typeof b==='string')return typeof a==='string'&&typeof b==='string'&&normalizeReadingTypography(a)===normalizeReadingTypography(b);
@@ -66,6 +68,19 @@ function sameTables(a:UnitReading,b:UnitReading) {
         &&a.tables.every((table,t)=>table.length===b.tables[t].length&&table.every((row,r)=>row.length===b.tables[t][r].length));
 }
 const sameSection=(a:FragmentAddress,b:FragmentAddress)=>a.kind===b.kind&&(a.kind==='line'||b.kind==='table-row'&&a.table===b.table);
+
+export function agreedEstimateHeader(tables: string[][][], table: number, readings: UnitReading[]) {
+    const rows = tables[table];
+    if (!rows) return null;
+    const headers = rows.flatMap((cells, row) => {
+        const columns = findEstimateColumns(cells);
+        return columns ? [{ row, columns }] : [];
+    });
+    const header = headers.length === 1 ? headers[0] : null;
+    if (!header || !readings.every(reading =>
+        reading.tables[table]?.[header.row] && fragmentValuesEqual(rows[header.row], reading.tables[table][header.row]))) return null;
+    return header;
+}
 const hasValue=(value:FragmentValue)=>typeof value==='string'?Boolean(value.trim()):value.some(v=>Boolean(v.trim()));
 
 /** Project reflowed text onto original line addresses only between unique, ordered anchors.
@@ -177,6 +192,33 @@ export function planFragmentTargets(unit:ReadingUnit,saved:VerifiedUnit):Fragmen
     for(const note of notes){
         const id=noteTargets.get(note);
         if(!id||!targets.some(target=>fragmentAddressKey(target.address)===id))issues.push('Unbound source uncertainty: '+note);
+    }
+    if (unit.kind === 'PDF_PAGE' && tablesAligned && (issues.length || targets.length)) {
+        for (const [table, rows] of primary.tables.entries()) {
+            const header = agreedEstimateHeader(primary.tables, table, readings);
+            if (!header) continue;
+            const footerRow = rows.length - 1;
+            if (footerRow <= header.row + 1 || rows[footerRow].length !== header.columns.width ||
+                !readEstimateFooter(rows[footerRow], header.columns)) continue;
+            const stableRows = blocks.filter((block, index) => block.address.kind === 'table-row' &&
+                block.address.table === table && !disputed[index] && unique(block));
+            const anchors = [header.row, footerRow].flatMap(row =>
+                stableRows.filter(block => block.address.kind === 'table-row' && block.address.row === row));
+            if (anchors.length !== 2) continue;
+            const covered = new Set(targets.flatMap(target => [target.address, ...target.anchors.map(anchor => anchor.address)])
+                .flatMap(address => address.kind === 'table-row' && address.table === table ? [address.row] : []));
+            const directlyTargeted = new Set(targets.map(target => fragmentAddressKey(target.address)));
+            const body = stableRows.filter(block => block.address.kind === 'table-row' && block.address.row > header.row &&
+                block.address.row < footerRow && !directlyTargeted.has(block.id) &&
+                Array.isArray(block.value) && readEstimateItemCode(block.value[header.columns.item] ?? ''));
+            const uncovered = body.filter(row => row.address.kind === 'table-row' && !covered.has(row.address.row));
+            const needsBounds = !covered.has(header.row) || !covered.has(footerRow);
+            const rowsToConfirm = uncovered.length === 0 && needsBounds ? body.slice(0, 1) : uncovered;
+            for (const row of rowsToConfirm.slice(0, FRAGMENT_LIMIT)) {
+                targets.push({ id: 'fragment:' + row.id, unitId: unit.id, viewIds: unit.views.map(view => view.id),
+                    address: row.address, anchors, reason: ESTIMATE_CONTEXT_REASON });
+            }
+        }
     }
     return {targets,issues:[...new Set(issues)]};
 }

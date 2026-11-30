@@ -49,7 +49,7 @@ function label(value: string) {
     return { key, basis };
 }
 
-function findColumns(cells: string[]) {
+export function findEstimateColumns(cells: string[]) {
     const labels = cells.map(label);
     const columns = (names: string[]) => labels.flatMap(({ key }, index) => names.includes(key) ? [index] : []);
     const [item, description, unit, quantity, total] = [aliases.item, aliases.description, aliases.unit, aliases.quantity, aliases.total]
@@ -69,7 +69,7 @@ function findColumns(cells: string[]) {
     };
 }
 
-type EstimateColumns = NonNullable<ReturnType<typeof findColumns>>;
+type EstimateColumns = NonNullable<ReturnType<typeof findEstimateColumns>>;
 
 function decimals(value: string, maxPlaces: number) {
     const match = printedDecimal.exec(value.replace(directionalMarks, '').trim());
@@ -92,7 +92,7 @@ function displayCents(cents: bigint): number | null {
     return BigInt(amount.toFixed(2).replace('.', '')) === cents ? amount : null;
 }
 
-function readItemCode(value: string) {
+export function readEstimateItemCode(value: string) {
     const code = value.replace(directionalMarks, '').trim()
         .replace(/(?<=\d)[ \t]*\r?\n[ \t]*(?=\d)/gu, '');
     return /^\d{1,3}(?:\.\d{1,4}){2,4}$/u.test(code) ? code : null;
@@ -126,7 +126,7 @@ function readBodyLine(index: number, cells: string[], columns: EstimateColumns, 
     };
 }
 
-function readFooter(cells: string[], columns: EstimateColumns) {
+export function readEstimateFooter(cells: string[], columns: EstimateColumns) {
     const text = cells.filter((cell, index) => index !== columns.total && cell.trim());
     if (text.length !== 1) return null;
     const heading = label(text[0]);
@@ -141,7 +141,7 @@ export function calculateVerifiedEstimate(input: EstimateTableRow[]): VerifiedEs
         (position > 0 && index <= input[position - 1].index))) return null;
 
     const headers = input.flatMap(({ index, cells }, position) => {
-        const columns = cells && findColumns(cells);
+        const columns = cells && findEstimateColumns(cells);
         return columns ? [{ index, position, columns }] : [];
     });
     if (headers.length !== 1) return null;
@@ -153,13 +153,13 @@ export function calculateVerifiedEstimate(input: EstimateTableRow[]): VerifiedEs
         const { index, cells } = input[position];
         if (!cells || cells.length !== columns.width) continue;
 
-        const parsedFooter = readFooter(cells, columns);
+        const parsedFooter = readEstimateFooter(cells, columns);
         if (parsedFooter) {
             footer = { ...parsedFooter, index, position };
             break;
         }
 
-        const code = readItemCode(cells[columns.item]);
+        const code = readEstimateItemCode(cells[columns.item]);
         if (!code) continue;
         codeCounts.set(code, (codeCounts.get(code) ?? 0) + 1);
         const parsedLine = readBodyLine(index, cells, columns, code);
