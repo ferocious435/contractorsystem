@@ -12,6 +12,20 @@ function select(documents,current=question,previous=''){
  return result;
 }
 
+test('same section numbers and dates cannot cross an explicitly different road',()=>{
+ const sources=[
+  document('letter','תאריך: 18.03.2025\nהחיבור לניקוז בכביש 74 בחתכים 2541–2542 נדון בפרוטוקול מיום 14.02.25.','מכתב.txt'),
+  document('plan','DRAINAGE LAYOUT\n2541\t2542','layout.txt'),
+  document('correct','תאריך: 14.02.25\nנדרשת בדיקת ניקוז בכביש 74 לפני עבודות החיבור.'),
+  document('wrong-road','Road 75 STORM DRAIN near sections 2541 and 2542 is approved.','other-road.txt'),
+  document('wrong-date','תאריך: 14.02.25\nבוצע חיבור לניקוז בכביש מס׳ 75 והתעלה אושרה.'),
+  document('unrelated-numbers','Drainage network job 2541 and invoice 2542 were approved.','invoice.txt')
+ ];
+ const ids=select(sources,'מה מצב חיבור ניקוז בכביש מס׳ 74 בחתכים 2541–2542?').sources.map(source=>source.documentId);
+ for(const id of ['letter','plan','correct']) assert.ok(ids.includes(id),id);
+ for(const id of ['wrong-road','wrong-date','unrelated-numbers']) assert.ok(!ids.includes(id),id);
+});
+
 test('long numbered payment clauses retain the opening proposal and conditional response',()=>{
  const preamble='נספח\nתאריך: ______\n'+('פרטי הצדדים וכתובותיהם למסירת הודעות.\n'.repeat(18))+'הואיל: הקבלן ביקש שינוי שיטת קידוח צינורות ברחוב ספיר באמצעות מכונת MTM.\nוהואיל: המזמינה מוכנה לקבל את הבקשה בכפוף לתנאים הבאים.\n';
  const method='2. מוסכם שינוי שיטת קידוח צינורות ברחוב ספיר באמצעות מכונת MTM בתנאי הנספח.\n';

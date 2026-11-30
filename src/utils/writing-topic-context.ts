@@ -8,13 +8,34 @@ type Range = {start: number; end: number};
 type DatedRange = Range & {raw: string; key: string; family: number};
 type Block = Range & {document: WritingTopicDocument; score: number};
 type Query = Array<{aliases: Set<string>; weight: number}>;
+type TopicGroup = {document: WritingTopicDocument; date: DatedRange | null; uncertain: boolean; ranges: Range[]; score: number};
 const LIMIT = 2400;
-const GENERIC = meaningfulRetrievalTerms('הסבר מתועד בנושא נושא מצב איך התקדמו התקדמות הנחיות הנחיה הוכח בוצע הבדל טענת מקורות הפניות פניות בסיס סגור הושלם אפשר להמשיך הקשר זמן מפעל חברה חברת מסמך מסמכים פרט עדכון ביצוע עדיין בין לבין לראות האם ותן ליד status explain history latest current company factory document documents topic progress closed');
+const GENERIC = meaningfulRetrievalTerms('הסבר מתועד בנושא נושא מצב איך התקדמו התקדמות הנחיות הנחיה הוכח בוצע הבדל טענת מקורות הפניות פניות בסיס סגור הושלם אפשר להמשיך הקשר זמן מפעל חברה חברת מסמך מסמכים פרט עדכון ביצוע עדיין בין לבין לראות האם ותן ליד השתנה לאורך סדר האירועים ציין קשר מקום מדויק לכל שלב אותה נקודה העניין תשובה קצרה קביעה status explain history latest current company factory document documents topic progress closed');
+
+function roadNumbers(text: string): string[] {
+    return [...text.matchAll(/(?<![\p{L}])(?:[בכמלשוה]{0,2}כ[\t ]*ב[\t ]*י[\t ]*ש(?:ים)?|roads?)\s*(?:(?:מס(?:[׳'"״]|פר)?|no\.?)\s*)?#?\s*(\d{1,4})(?!\d)/giu)]
+        .map(match => 'road:' + match[1]);
+}
+
+function namedSectionNumbers(text: string): string[] {
+    return [...text.matchAll(/(?:חתך|חתכ(?:ים|י)|sections?|chainage|stations?)\s*#?\s*(\d{3,6}(?:\s*(?:[-–—,\/]|ו\s*-?|and\b)\s*\d{3,6})*)(?!\d)/giu)]
+        .flatMap(match => (match[1].match(/\d+/gu) || []).map(number => 'section:' + number));
+}
+function sectionNumbers(text: string): string[] {
+    // Drawings may extract a row of station labels without a caption.
+    const numericRows = [...text.matchAll(/^[\t ]*\d{3,6}(?:[\t ]+\d{3,6})*[\t ]*\r?$/gmu)];
+    return [...namedSectionNumbers(text), ...numericRows.flatMap(row =>
+        (row[0].match(/\d+/gu) || []).map(number => 'section:' + number))];
+}
+
 function terms(text: string): Set<string> {
     const result = meaningfulRetrievalTerms(writingRetrievalQuery(text));
     // Hebrew construct nouns: מדידת / מדידה. These are retrieval hints only.
     for (const term of result) if (/^[א-ת]{2,}דת$/u.test(term)) result.add(term.slice(0, -1) + 'ה');
     if (/(?<![א-ת])(?:לחתום|חתו[םמה]|חתומי[םת]|חתימה|חתימת|נחת[םמה]|נחתמו|[בלת]?תוקף)(?![א-ת])/u.test(text)) result.add('documentauthority');
+    if (['ניקוז', 'drainage', 'drain'].some(term => result.has(term))) result.add('drainage');
+    for (const road of roadNumbers(text)) result.add(road);
+    for (const section of sectionNumbers(text)) result.add(section);
     return result;
 }
 function queryGroups(text: string): Set<string>[] {
@@ -27,7 +48,8 @@ function queryGroups(text: string): Set<string>[] {
         for (const group of shared) for (const term of group) aliases.add(term);
         groups = [...groups.filter(group => !shared.includes(group)), aliases];
     }
-    return groups;
+    const locations = [...new Set([...roadNumbers(text), ...namedSectionNumbers(text)])];
+    return [...groups, ...locations.map(location => new Set([location]))];
 }
 function relevance(text: string, query: Query): number {
     const found = terms(text), matched = query.filter(group => [...group.aliases].some(term => found.has(term)));
@@ -101,6 +123,55 @@ function boundedBlock(block: Block, query: Query): Range[] {
     return [...(heading ? [{start: block.start, end: firstEnd}] : []), {start: best.start, end}];
 }
 
+function sectionLines(text: string, range: Range, query: Query): Range[] {
+    const sections = new Set(query.flatMap(({aliases}) => [...aliases].filter(term => term.startsWith('section:'))));
+    if (!sections.size || range.end - range.start <= LIMIT) return [];
+    const matches = [];
+    for (const line of text.slice(range.start, range.end).matchAll(/[^\r\n]+/gu)) {
+        if (line[0].length > LIMIT) continue;
+        if (!sectionNumbers(line[0]).some(section => sections.has(section))) continue;
+        matches.push({start: range.start + line.index, end: range.start + line.index + line[0].length});
+    }
+    return matches;
+}
+
+function requestedSections(group: TopicGroup, sections: readonly string[]): number {
+    const present = new Set(group.ranges.flatMap(range => sectionNumbers(group.document.text.slice(range.start, range.end))));
+    return sections.filter(section => present.has(section)).length;
+}
+
+function groupRoads(group: TopicGroup): string[] {
+    return group.ranges.flatMap(range => roadNumbers(group.document.text.slice(range.start, range.end)));
+}
+
+function compatibleRoads(scope: readonly string[], candidate: TopicGroup): boolean {
+    const roads = groupRoads(candidate);
+    return !scope.length || !roads.length || scope.some(road => roads.includes(road));
+}
+
+function referencedGroups(seeds: readonly TopicGroup[], groups: readonly TopicGroup[], queryRoads: readonly string[]): TopicGroup[] {
+    const related = new Set<TopicGroup>(), seen = new Set(seeds);
+    let pending = seeds;
+    for (let hop = 0; hop < 2 && pending.length; hop++) {
+        const next: TopicGroup[] = [];
+        for (const source of pending) for (const range of source.ranges) {
+            const excerpt = source.document.text.slice(range.start, range.end);
+            for (const match of excerpt.matchAll(/(?:מיום|dated|minutes of|letter of)\s+(\d{1,2}[/.]\d{1,2}[/.](?:\d{4}|\d{2}))(?!\d)/giu)) {
+                const date = dateParts(match[1]);
+                if (!date) continue;
+                const hits = groups.filter(group => !group.uncertain && group.date && group !== source &&
+                    (group.date.family === date.family ? group.date.key === date.key : group.date.key.slice(-8) === date.key.slice(-8)) &&
+                    compatibleRoads([...queryRoads, ...groupRoads(source)], group));
+                // Date is a retrieval hint only. Ambiguous or conflicting dates cannot join files.
+                if (hits.length !== 1 || seen.has(hits[0])) continue;
+                related.add(hits[0]); seen.add(hits[0]); next.push(hits[0]);
+            }
+        }
+        pending = next;
+    }
+    return [...related].slice(0, 6);
+}
+
 /** Deterministic topic/history retrieval. Dates order evidence; they confer no authority. */
 export function selectWritingTopicContext(documents: readonly WritingTopicDocument[], question: string, previousQuestion = ''): WritingTopicSelection {
     const result: WritingTopicSelection = {sources: [], warnings: []}, seen = new Set<string>(), warned = new Set<string>();
@@ -110,12 +181,16 @@ export function selectWritingTopicContext(documents: readonly WritingTopicDocume
         if (!warned.has(key)) {result.warnings.push({documentId, reason}); warned.add(key);}
     };
     for (const queryText of [question, ...(previousQuestion.trim() ? [previousQuestion] : [])]) {
-        const query: Query = queryGroups(queryText).map(aliases => ({aliases, weight: 1 + Math.log(1 + documents.length /
-            (1 + corpusTerms.filter(found => [...aliases].some(term => found.has(term))).length))}));
+        const query: Query = queryGroups(queryText).map(aliases => {
+            const location = [...aliases].some(term => term.startsWith('road:') || term.startsWith('section:'));
+            const occurrences = corpusTerms.filter(found => [...aliases].some(term => found.has(term))).length;
+            return {aliases, weight: (location ? 2 : 1) * (1 + Math.log(1 + documents.length / (1 + occurrences)))};
+        });
         if (!query.length) continue;
-        const groups = documents.flatMap(document => {
+        const groups = documents.flatMap((document): TopicGroup[] => {
             const documentBlocks = blocks(document);
-            const ranked = documentBlocks.map(range => ({...range, document, score: relevance(document.text.slice(range.start, range.end), query)}))
+            const focusedRanges = documentBlocks.flatMap(range => sectionLines(document.text, range, query));
+            const ranked = [...documentBlocks, ...focusedRanges].map(range => ({...range, document, score: relevance(document.text.slice(range.start, range.end), query)}))
                 .filter(block => block.score > 0).sort((a,b) => b.score - a.score || a.start - b.start);
             if (!ranked.length) return [];
             const date = headerDate(document.text);
@@ -139,15 +214,22 @@ export function selectWritingTopicContext(documents: readonly WritingTopicDocume
             });
             return ranges.length ? [{document, date, uncertain, ranges, score: ranked[0].score}] : [];
         }).sort((a,b) => b.score - a.score || a.document.id.localeCompare(b.document.id));
+        const sections = [...new Set(namedSectionNumbers(queryText))];
+        const roads = roadNumbers(queryText);
+        const scopedGroups = sections.length && roads.length ? groups.filter(group => compatibleRoads(roads, group)) : groups;
         // Cover both ends of each explicit year format. A short year is not
         // silently expanded into a guessed century, nor is a filename a date.
         const endpoints: typeof groups = [];
         for (const family of [2, 4]) {
-            const dated = groups.filter(group => group.date?.family === family && !group.uncertain)
+            const dated = scopedGroups.filter(group => group.date?.family === family && !group.uncertain)
                 .sort((a,b) => a.date!.key.localeCompare(b.date!.key) || b.score - a.score || a.document.id.localeCompare(b.document.id));
             if (dated.length) endpoints.push(dated[dated.length - 1], dated[0]);
         }
-        const ordered = [...new Set([...endpoints, ...groups])];
+        const located = sections.length ? scopedGroups.map(group => ({group, count: requestedSections(group, sections)}))
+            .filter(({count}) => count > 0).sort((a,b) => b.count - a.count).slice(0,4) : [];
+        const bestLocation = located.filter(({count}) => count === located[0].count).map(({group}) => group);
+        const linked = referencedGroups(bestLocation.length ? bestLocation : scopedGroups.slice(0,4), groups, roads);
+        const ordered = [...new Set([...bestLocation, ...linked, ...located.map(({group}) => group), ...endpoints, ...scopedGroups])];
         for (const group of ordered) {
             const ranges = [...group.ranges, ...(group.date ? [group.date] : [])];
             for (const range of ranges) {

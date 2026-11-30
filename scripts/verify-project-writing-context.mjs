@@ -23,6 +23,50 @@ test('consultant and ordinary letters can load a project with the migrated docum
   assert.equal(context.sources[0]?.quote,quote);
  }
 });
+test('a consultant finds English plan labels by exact section numbers along with the related letter and minutes',async()=>{
+ const plan=(id,text)=>({...doc(id,text,id+'.pdf'),parsed_json:{source_reading:{version:'page-coverage-v1',complete:true,totalPages:1,readPages:[1],unreadablePages:[]}}});
+ const matchingPlan='STORM DRAIN POC near sections 2541 and 2542';
+ const docs=[
+  plan('nearby-plan','STORM DRAIN POC near sections 25410 and 25420'),
+  plan('site-plan',matchingPlan),
+  doc('letter','מכתב\nתאריך: 18.03.2025\nהחיבור לניקוז בכביש 74 בחתכים 2541 ו-2542 ממתין לתשובה.','מכתב על חיבור הניקוז.txt'),
+  doc('minutes','פרוטוקול\nתאריך: 03.02.2025\nבכביש 74 נדרשת בדיקת המוצא לפני המשך עבודות הניקוז.','פרוטוקול ישיבה.txt'),
+  ...Array.from({length:40},(_,i)=>doc('background-'+i,'הנחיה לניקוז כביש אחר. יש לבדוק את המסמכים והתכניות לפני המשך העבודה.'))
+ ];
+ const question='מה ידוע על חיבור הניקוז בכביש 74 באזור חתכים 2541–2542 לפי התכנית, המכתב והפרוטוקול?';
+ const context=await loadProjectWritingContext(clientFor(docs),project,owner,question,'',{includeTopicHistory:true});
+ const planExcerpt=context.sources.find(source=>source.documentId==='site-plan');
+ assert.equal(planExcerpt?.quote,matchingPlan);
+ assert.ok(!context.sources.some(source=>source.documentId==='nearby-plan'));
+ assert.ok(context.sources.some(source=>source.documentId==='letter'&&source.quote.includes('ממתין לתשובה')));
+ assert.ok(context.sources.some(source=>source.documentId==='minutes'&&source.quote.includes('נדרשת בדיקת המוצא')));
+});
+test('section references from a dense drawing stay in the context alongside direct correspondence',async()=>{
+ const sectionLabels='2541\t2542';
+ const drawing='DRAINAGE OVERVIEW\n'+('Offset northing graph. Existing network and elevations. '.repeat(80))
+     +'\n'+sectionLabels+'\n'+('Offset northing graph. Existing network and elevations. '.repeat(80));
+ const plan={...doc('long-plan',drawing,'layout.pdf'),
+  parsed_json:{source_reading:{version:'page-coverage-v1',complete:true,totalPages:1,readPages:[1],unreadablePages:[]}}};
+ const others=Array.from({length:40},(_,i)=>doc('other-'+i,'תאריך: 17.01.2025\nבכביש 74 נדונה המשך עבודת הניקוז. החיבור ומיקום התעלה לא נבדקו.'));
+ const letter=doc('direct-letter','תאריך: 18.03.2025\nעבודת החיבור לניקוז בכביש 74 תיעצר בחתכים 2541 ו-2542 עד להנחיה.');
+ const context=await loadProjectWritingContext(clientFor([...others,letter,plan]),project,owner,
+     'מה ידוע על עבודות החיבור לניקוז בכביש 74 ליד חתכים 2541–2542?','',{includeTopicHistory:true});
+ assert.ok(context.sources.some(source=>source.documentId==='long-plan'&&source.quote.includes(sectionLabels)));
+ assert.ok(context.sources.some(source=>source.documentId==='direct-letter'&&source.quote.includes('תיעצר')));
+});
+test('a dated letter reference recovers related minutes without treating the date as proof of applicability',async()=>{
+ const letter=doc('site-letter','תאריך: 18.03.2025\nחיבור הניקוז בכביש 74 בחתכים 2541 ו-2542 ממתין לתשובה לפי פרוטוקול ישיבה מיום 14.02.25.','מכתב שטח.txt');
+ const correct='בדיקת הניקוז ליד התעלה בכביש 74 נדרשת עקב זרימה עליונה, ולהמשך העבודה יש לתאם בדיקת מוצא.';
+ const sameDate='בפרויקט אחר מתוכנן גינון לאחר בחירת שתילים.';
+ const minutes=doc('cited-minutes','תאריך: 14.02.25\n'+correct,'פרוטוקול ישיבה.txt');
+ const distractors=Array.from({length:40},(_,i)=>doc('background-'+i,
+  'תאריך: '+(i<20?'10.02.25':'20.02.25')+'\nכביש 74: חיבור הניקוז נבדק. תנאי החיבור לניקוז ליד קטע העבודות ייבדקו שוב.'));
+ const context=await loadProjectWritingContext(clientFor([...distractors,letter,minutes,doc('unrelated-minutes','תאריך: 14.02.25\n'+sameDate)]),
+  project,owner,'מה ידוע על חיבור הניקוז בכביש 74 באזור חתכים 2541–2542?','',{includeTopicHistory:true});
+ assert.ok(context.sources.some(source=>source.documentId==='site-letter'&&source.quote.includes('2541')));
+ assert.ok(context.sources.some(source=>source.documentId==='cited-minutes'&&source.quote.includes(correct)));
+ assert.ok(!context.sources.some(source=>source.documentId==='unrelated-minutes'));
+});
 test('a relevant saved source beyond the first database page is available to the question',async()=>{
  const documents=Array.from({length:1000},(_,i)=>doc('doc-'+i,'אין שינויים בגינון.'));
  documents.push(doc('doc-mtm','שינוי מת״מ מותנה בנספח חתום ובאישור בכתב.'));
