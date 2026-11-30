@@ -124,3 +124,30 @@ test('uses explicit consistent VAT labels and leaves missing or conflicting base
     const vatInDescription = first.map((cell, index) => index === 5 ? 'עבודה א כולל מע״מ' : cell);
     assert.equal(calculateVerifiedEstimate(indexed([header, vatInDescription, total('1,200.00')])).vatBasis, null);
 });
+const stagedHeader = ['סה"כ', 'תוספת רווח קבלני', 'מחיר יחידה לאחר הנחה', 'אחוז הנחה(עפ"י החוזה)', 'סה"כ',
+    'מחיר יחידה', 'כמות חוזה', 'יחידה', 'תיאור עבודה', 'תאור סעיפים', "מס' סעיף", 'חוזה / מחירון', "מס'"];
+const stagedRow = ['₪ 15,192.58', '12.00%', '₪ 13,564.80', '-20.00%', '₪ 16,956.00', '₪ 15.70',
+    '1,080.00', 'מ"ר', 'עבור פירוק הכוורת', 'פירוק משטחי כוורת קיימת', '51.01.1110', 'נת"י 12/24', '1'];
+const stagedFooter = ['₪ 15,192.58', 'סה"כ להצעת מחיר:'];
+
+test('checks both printed totals, a contractual discount and a contractor markup', () => {
+    for (const rows of [[stagedHeader, stagedRow, stagedFooter], [stagedHeader, stagedRow, stagedFooter].map(row => row.toReversed())]) {
+        const result = calculateVerifiedEstimate(indexed(rows));
+        assert.ok(result);
+        assert.deepEqual(result.rows[0], { index: 5, itemCode: '51.01.1110', description: 'פירוק משטחי כוורת קיימת',
+            unit: 'm2', quantity: 1080, unitPrice: 15.70, lineTotal: 15192.58,
+            adjustment: { baseTotal: 16956, discountPercent: 20, discountedTotal: 13564.80, markupPercent: 12 } });
+        assert.equal(result.subtotal, 15192.58);
+        assert.equal(result.complete, true);
+        assert.equal(result.vatBasis, null);
+    }
+});
+
+test('shows the proven part and rejects inconsistent adjustment values without assuming VAT', () => {
+    const unknown = [stagedHeader, null, stagedRow, stagedFooter];
+    assert.equal(calculateVerifiedEstimate(indexed(unknown)).subtotal, 15192.58);
+    assert.equal(calculateVerifiedEstimate(indexed(unknown)).complete, false);
+    for (const [column, value] of [[0, '₪ 15,192.57'], [1, '-12%'], [2, '₪ 13,564.81'], [3, '20.00%'], [4, '₪ 16,955.99']]) {
+        assert.equal(calculateVerifiedEstimate(indexed([stagedHeader, stagedRow.with(column, value), stagedFooter])), null);
+    }
+});

@@ -1,6 +1,6 @@
 import type {ReadingScope,ReadingUnit,Rect,RenderedView,UnitReading,VerifiedUnit} from './visual-source-reading';
 import {normalizeReadingTypography} from './visual-source-response';
-import {findEstimateColumns,readEstimateFooter,readEstimateItemCode} from './verified-estimate.ts';
+import {findEstimateColumns,readEstimateFooter,readEstimateItemCode,readProposalFooter} from './verified-estimate.ts';
 
 export type FragmentAddress={kind:'line';line:number}|{kind:'table-row';table:number;row:number};
 export type FragmentValue=string|string[];
@@ -50,6 +50,7 @@ export type FragmentRenderer=((unit:ReadingUnit,rect:Rect)=>Promise<RenderedView
 };
 export const FRAGMENT_LIMIT=4;
 export const ESTIMATE_CONTEXT_REASON='Confirm the estimate header and printed total on an incomplete page';
+export const STAGED_ESTIMATE_REASON='Confirm the priced row and proposal total with separate discount and markup';
 export const fragmentAddressKey=(a:FragmentAddress)=>a.kind==='line'?`line:${a.line}`:`table:${a.table}:row:${a.row}`;
 export function fragmentValuesEqual(a:FragmentValue,b:FragmentValue):boolean {
     if(typeof a==='string'||typeof b==='string')return typeof a==='string'&&typeof b==='string'&&normalizeReadingTypography(a)===normalizeReadingTypography(b);
@@ -80,6 +81,41 @@ export function agreedEstimateHeader(tables: string[][][], table: number, readin
     if (!header || !readings.every(reading =>
         reading.tables[table]?.[header.row] && fragmentValuesEqual(rows[header.row], reading.tables[table][header.row]))) return null;
     return header;
+}
+
+export function agreedStagedEstimate(primary: UnitReading, table: number, readings: UnitReading[]) {
+    const header = agreedEstimateHeader(primary.tables, table, readings);
+    if (!header?.columns.stages) return null;
+    const {row: headerRow, columns} = header;
+    const observe = (reading: UnitReading) => {
+        const rows = reading.tables[table];
+        const start = rows.findIndex((row, index) => index > headerRow && readProposalFooter(row));
+        const end = start < 0 ? rows.length : start;
+        const body = rows.slice(headerRow + 1, end);
+        if (body.some(row => row.length !== columns.width)) return null;
+        const tail: FragmentAnchor[] = [];
+        for (let t = table; t < reading.tables.length; t += 1) {
+            const entries = reading.tables[t].slice(t === table ? end : 0);
+            if (t !== table && entries.length !== 1) break;
+            for (const [offset, value] of entries.entries()) {
+                if (!readProposalFooter(value)) return null;
+                const address = {kind:'table-row' as const,table:t,row:(t === table ? end : 0) + offset};
+                tail.push({id:fragmentAddressKey(address),address,value:value.filter(cell => cell.trim())});
+            }
+        }
+        const totals = tail.map(anchor => readProposalFooter(anchor.value as string[])!);
+        const quote = totals.find(total => total.key === 'סהכ להצעת מחיר');
+        if (!quote || totals.filter(total => total.key === quote.key).length !== 1 || totals.some(total => total.cents !== quote.cents)) return null;
+        return {body,end,footer:tail[totals.indexOf(quote)],quote};
+    };
+    const base = observe(primary);
+    if (!base) return null;
+    const others = readings.map(observe);
+    if (others.some(other => !other || other.end !== base.end || other.quote.cents !== base.quote.cents
+        || !fragmentValuesEqual(other.footer.value, base.footer.value))) return null;
+    const blankRows = base.body.flatMap((row, index) => row.every(cell => !cell.trim()) && others.every(other =>
+        other!.body[index].every(cell => !cell.trim())) ? [index + headerRow + 1] : []);
+    return {columns, headerRow, footer:base.footer, end:base.end, blankRows};
 }
 const hasValue=(value:FragmentValue)=>typeof value==='string'?Boolean(value.trim()):value.some(v=>Boolean(v.trim()));
 
@@ -219,6 +255,22 @@ export function planFragmentTargets(unit:ReadingUnit,saved:VerifiedUnit):Fragmen
                     address: row.address, anchors, reason: ESTIMATE_CONTEXT_REASON });
             }
         }
+    }
+    if (unit.kind === 'PDF_PAGE' && (issues.length || targets.length)) {
+        const stagedTargets: FragmentTarget[] = [];
+        for (const [table, rows] of primary.tables.entries()) {
+            const staged = agreedStagedEstimate(primary, table, readings);
+            if (!staged) continue;
+            const header = blocks.find(block => block.id === `table:${table}:row:${staged.headerRow}`)!;
+            for (let row = staged.headerRow + 1; row < staged.end; row += 1) {
+                if (!readEstimateItemCode(rows[row][staged.columns.item])) continue;
+                const address = {kind:'table-row' as const,table,row};
+                stagedTargets.push({id:'fragment:' + fragmentAddressKey(address),unitId:unit.id,viewIds:unit.views.map(view=>view.id),
+                    address,anchors:[header,staged.footer],reason:STAGED_ESTIMATE_REASON});
+            }
+        }
+        const used = new Set(stagedTargets.map(target => target.id));
+        return {targets:[...stagedTargets,...targets.filter(target => !used.has(target.id))],issues:[...new Set(issues)]};
     }
     return {targets,issues:[...new Set(issues)]};
 }

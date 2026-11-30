@@ -10,6 +10,7 @@ type EstimateLine = {
     quantity: number;
     unitPrice: number;
     lineTotal: number;
+    adjustment?: { baseTotal: number; discountPercent: number; discountedTotal: number; markupPercent: number };
 };
 
 type VatBasis = 'EXCL' | 'INCL';
@@ -34,8 +35,16 @@ const aliases = {
     discount: ['הנחה חוזית'],
 };
 const footerLabels = new Set(['סהכ', 'סך הכל', 'סהכ לתשלום', 'סהכ לתשלום בסיס', 'סהכ בסיס']);
+const proposalFooterLabels = new Set(['סהכ לבקשה', 'סהכ להצעת מחיר']);
 const directionalMarks = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 const printedDecimal = /^(\d+|\d{1,3}(?:,\d{3})+)(?:\.(\d+))?$/u;
+const wholePercent = BigInt(10000);
+
+type EstimateColumns = {
+    item: number; description: number; unit: number; quantity: number; total: number;
+    price: number; base?: number; width: number; basis: Set<VatBasis>;
+    stages?: { baseTotal: number; discount: number; discounted: number; markup: number; workDescription?: number };
+};
 
 function label(value: string) {
     const basis = new Set<VatBasis>();
@@ -49,9 +58,28 @@ function label(value: string) {
     return { key, basis };
 }
 
-export function findEstimateColumns(cells: string[]) {
+export function findEstimateColumns(cells: string[]): EstimateColumns | null {
     const labels = cells.map(label);
     const columns = (names: string[]) => labels.flatMap(({ key }, index) => names.includes(key) ? [index] : []);
+    const [markup] = columns(['תוספת רווח קבלני']);
+    if (markup !== undefined) {
+        const [item, description, unit, quantity, price, discount, discounted, totals, markups] = [aliases.item,
+            ['תאור סעיפים', 'תיאור סעיפים'], aliases.unit, ['כמות חוזה', ...aliases.quantity], aliases.basePrice,
+            ['אחוז הנחה(עפי החוזה)', 'אחוז הנחה (עפי החוזה)', 'אחוז הנחה'], aliases.netPrice, aliases.total,
+            ['תוספת רווח קבלני']].map(columns);
+        if ([item, description, unit, quantity, price, discount, discounted, markups].some(matches => matches.length !== 1)
+            || totals.length !== 2) return null;
+        // The printed order disambiguates the two identically titled total columns in either orientation.
+        const direction = Math.sign(markup - discounted[0]);
+        const total = markup + direction;
+        const baseTotal = discount[0] - direction;
+        if (discounted[0] + direction !== markup || discounted[0] - direction !== discount[0]
+            || !totals.includes(total) || !totals.includes(baseTotal) || baseTotal - direction !== price[0]) return null;
+        const work = columns(['תאור עבודה', 'תיאור עבודה']);
+        return { item: item[0], description: description[0], unit: unit[0], quantity: quantity[0], price: price[0],
+            total, width: cells.length, basis: labels[total].basis,
+            stages: { baseTotal, discount: discount[0], discounted: discounted[0], markup, workDescription:work.length===1?work[0]:undefined } };
+    }
     const [item, description, unit, quantity, total] = [aliases.item, aliases.description, aliases.unit, aliases.quantity, aliases.total]
         .map(columns);
     if ([item, description, unit, quantity, total].some(matches => matches.length !== 1)) return null;
@@ -69,8 +97,6 @@ export function findEstimateColumns(cells: string[]) {
     };
 }
 
-type EstimateColumns = NonNullable<ReturnType<typeof findEstimateColumns>>;
-
 function decimals(value: string, maxPlaces: number) {
     const match = printedDecimal.exec(value.replace(directionalMarks, '').trim());
     if (!match) return null;
@@ -84,6 +110,21 @@ function moneyCents(value: string) {
     const amount = decimals(value, 2);
     return amount && BigInt(amount.whole + amount.fractional.padEnd(2, '0'));
 }
+
+function proposalCents(value: string) {
+    return moneyCents(value.replace(directionalMarks, '').trim().replace(/^(?:₪\s*)|(?:\s*₪)$/u, ''));
+}
+
+function percentPoints(value: string, discount: boolean) {
+    const sign = discount ? '[-−]' : '\\+?';
+    const match = new RegExp(`^${sign}(\\d{1,3}(?:\\.\\d{1,2})?)\\s*%$`, 'u').exec(value.replace(directionalMarks, '').trim());
+    if (!match) return null;
+    const [whole, fraction = ''] = match[1].split('.');
+    const points = BigInt(whole + fraction.padEnd(2, '0'));
+    return discount && points > wholePercent ? null : points;
+}
+
+const roundDecimal = (numerator: bigint, denominator: bigint) => (numerator + denominator / BigInt(2)) / denominator;
 
 function displayCents(cents: bigint): number | null {
     const integer = Number(cents);
@@ -102,8 +143,9 @@ function readBodyLine(index: number, cells: string[], columns: EstimateColumns, 
     const description = cells[columns.description].trim();
     const unit = normalizeWorkChangeUnit(cells[columns.unit]);
     const quantity = decimals(cells[columns.quantity], 6);
-    const rate = moneyCents(cells[columns.price]);
-    const total = moneyCents(cells[columns.total]);
+    const amount = columns.stages ? proposalCents : moneyCents;
+    const rate = amount(cells[columns.price]);
+    const total = amount(cells[columns.total]);
     if (!description || !unit || !quantity || rate === null || total === null) return null;
     if (columns.base !== undefined) {
         const base = moneyCents(cells[columns.base]);
@@ -114,19 +156,45 @@ function readBodyLine(index: number, cells: string[], columns: EstimateColumns, 
     const numerator = BigInt(quantity.whole + quantity.fractional);
     const denominator = BigInt(10) ** BigInt(quantity.fractional.length);
     if (numerator === BigInt(0) || !Number.isSafeInteger(Number(numerator))) return null;
-    const product = (numerator * rate + denominator / BigInt(2)) / denominator;
-    if (product !== total) return null;
+    const product = roundDecimal(numerator * rate, denominator);
+    let adjustment: EstimateLine['adjustment'];
+    if (columns.stages) {
+        const stages = columns.stages;
+        const discount = percentPoints(cells[stages.discount], true);
+        const markup = percentPoints(cells[stages.markup], false);
+        if (discount === null || markup === null || amount(cells[stages.baseTotal]) !== product) return null;
+        const discounted = roundDecimal(product * (wholePercent - discount), wholePercent);
+        if (amount(cells[stages.discounted]) !== discounted || roundDecimal(discounted * (wholePercent + markup), wholePercent) !== total) return null;
+        const baseTotal = displayCents(product), discountedTotal = displayCents(discounted);
+        if (baseTotal === null || discountedTotal === null) return null;
+        adjustment = { baseTotal, discountPercent: Number(discount) / 100, discountedTotal, markupPercent: Number(markup) / 100 };
+    } else if (product !== total) return null;
 
     const unitPrice = displayCents(rate);
     const lineTotal = displayCents(total);
     if (unitPrice === null || lineTotal === null) return null;
     return {
         cents: total,
-        line: { index, itemCode, description, unit, quantity: Number(numerator) / Number(denominator), unitPrice, lineTotal },
+        line: { index, itemCode, description, unit, quantity: Number(numerator) / Number(denominator), unitPrice, lineTotal,
+            ...(adjustment ? { adjustment } : {}) },
     };
 }
 
+export function readProposalFooter(cells: string[]) {
+    const printed = cells.filter(cell => cell.trim());
+    const pair = printed.length === 1 ? printed[0].split(/\s*:\s*/u) : printed;
+    if (pair.length !== 2) return null;
+    for (const [heading, amount] of [pair, pair.toReversed()]) {
+        const parsed = label(heading.replace(/:\s*$/u, ''));
+        const cents = proposalCents(amount);
+        if (proposalFooterLabels.has(parsed.key) && cents !== null) return { ...parsed, cents };
+    }
+    return null;
+}
+
 export function readEstimateFooter(cells: string[], columns: EstimateColumns) {
+    if (columns.stages) return readProposalFooter(cells);
+    if (cells.length !== columns.width) return null;
     const text = cells.filter((cell, index) => index !== columns.total && cell.trim());
     if (text.length !== 1) return null;
     const heading = label(text[0]);
@@ -151,7 +219,7 @@ export function calculateVerifiedEstimate(input: EstimateTableRow[]): VerifiedEs
     let footer = null;
     for (let position = headerPosition + 1; position < input.length; position += 1) {
         const { index, cells } = input[position];
-        if (!cells || cells.length !== columns.width) continue;
+        if (!cells) continue;
 
         const parsedFooter = readEstimateFooter(cells, columns);
         if (parsedFooter) {
@@ -159,6 +227,7 @@ export function calculateVerifiedEstimate(input: EstimateTableRow[]): VerifiedEs
             break;
         }
 
+        if (cells.length !== columns.width) continue;
         const code = readEstimateItemCode(cells[columns.item]);
         if (!code) continue;
         codeCounts.set(code, (codeCounts.get(code) ?? 0) + 1);
@@ -177,7 +246,8 @@ export function calculateVerifiedEstimate(input: EstimateTableRow[]): VerifiedEs
     if (!rows.length || subtotal === null) return null;
 
     const complete = footer !== null && headerPosition === 0 && footer.position === input.length - 1 &&
-        footer.index === headerIndex + input.length - 1 && rows.length === input.length - 2 &&
+        input.every(({ index }, position) => index === headerIndex + position) &&
+        rows.length === input.slice(1, -1).filter(({ cells }) => !columns.stages || !cells?.length || cells.some(cell => cell.trim())).length &&
         footer.cents === subtotalCents;
     const vatLabels = new Set([...columns.basis, ...(footer?.basis ?? [])]);
     return {

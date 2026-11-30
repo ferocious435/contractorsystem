@@ -6,7 +6,7 @@ import {validReadingRect,validReadingHash,type ReadingScope,type ReadingUnit,typ
 import {normalizeReadingTypography} from '@/utils/visual-source-response';
 import {readEstimateItemCode} from '@/utils/verified-estimate';
 import {findPositionedDifference,confirmPositionedReading,matchingPrintedWitnesses} from '@/server/documents/pdf-positioned-text.server';
-import {agreedEstimateHeader,alignFragmentLines,ESTIMATE_CONTEXT_REASON,fragmentAddressKey,fragmentBlocks,fragmentValuesEqual,planFragmentTargets,primaryFragmentReading,uncertaintyQuote,quoteOccurrences,
+import {agreedEstimateHeader,alignFragmentLines,ESTIMATE_CONTEXT_REASON,STAGED_ESTIMATE_REASON,fragmentAddressKey,fragmentBlocks,fragmentValuesEqual,planFragmentTargets,primaryFragmentReading,uncertaintyQuote,quoteOccurrences,
     type FragmentProof,type FragmentResponse,type FragmentTarget,type FragmentValue,type FragmentRenderer} from '@/utils/visual-fragment-contracts';
 
 const digest=(value:string|Uint8Array)=>createHash('sha256').update(value).digest('hex');
@@ -37,6 +37,18 @@ function response(value:unknown,target:FragmentTarget):FragmentResponse|null {
         }
     }
     const parsed=value as unknown as FragmentResponse;
+    if(target.reason===STAGED_ESTIMATE_REASON){
+        const footer=target.anchors.at(-1);
+        const block=parsed.blocks.find(block=>block.id===footer?.id);
+        if(block&&footer&&Array.isArray(block.value)&&Array.isArray(footer.value)){
+            const cells=block.value.filter(cell=>cell.trim());
+            const labelPosition=(cell:string)=>/\p{Script=Hebrew}/u.test(cell)?cell.replace(/^\s*:\s*/u,'').replace(/:\s*$/u,''):cell;
+            block.value=cells.map(cell=>{
+                const matches=(footer.value as string[]).filter(expected=>fragmentValuesEqual(labelPosition(cell),labelPosition(expected)));
+                return matches.length===1?matches[0]:cell;
+            });
+        }
+    }
     const blocks=new Map(parsed.blocks.map(block=>[block.id,block.value]));
     const exact=(anchor:FragmentTarget['anchors'][number])=>fragmentValuesEqual(blocks.get(anchor.id)!,anchor.value);
     if(target.anchors.every(exact))return parsed;
@@ -51,7 +63,7 @@ function response(value:unknown,target:FragmentTarget):FragmentResponse|null {
             continue;
         }
         const cells=blocks.get(anchor.id);
-        if(anchor.address.table!==table||!Array.isArray(cells)||cells.length!==row.length
+        if((target.reason!==STAGED_ESTIMATE_REASON&&(anchor.address.table!==table||Array.isArray(cells)&&cells.length!==row.length))||!Array.isArray(cells)
             ||!fragmentValuesEqual(cells.toReversed(),anchor.value))return null;
         if(!exact(anchor))directionConfirmed=true;
     }
@@ -127,6 +139,20 @@ function sameWitnessText(a:FragmentValue,b:FragmentValue):boolean {
     if(typeof a==='string'||typeof b==='string')return typeof a==='string'&&typeof b==='string'&&key(a)===key(b);
     return a.length===b.length&&a.every((s,i)=>key(s)===key(b[i]));
 }
+export function stagedTextWitness(values:[FragmentValue,FragmentValue],base:VerifiedUnit,target:FragmentTarget,unit:ReadingUnit) {
+    const address=target.address,[first,second]=values;
+    if(target.reason!==STAGED_ESTIMATE_REASON||address.kind!=='table-row'||!Array.isArray(first)||!Array.isArray(second)||first.length!==second.length)return null;
+    const primary=primaryFragmentReading(unit,base);
+    const readings=base.views.flatMap(view=>view.confirmation?[view.reading,view.confirmation]:[view.reading]);
+    const columns=primary&&agreedEstimateHeader(primary.tables,address.table,readings)?.columns;
+    if(!columns?.stages)return null;
+    const differences=first.flatMap((text,index)=>fragmentValuesEqual(text,second[index])?[]:[index]);
+    if(!differences.length||differences.some(index=>(index!==columns.description&&index!==columns.stages?.workDescription)
+        ||[first[index],second[index]].some(text=>!/^\s*[\p{Script=Hebrew}\p{M}]+(?:\s+[\p{Script=Hebrew}\p{M}]+)*\s*$/u.test(text))))return null;
+    const choice=values.findIndex(value=>Array.isArray(value)&&differences.every(index=>readings.every(reading=>
+        fragmentValuesEqual(value[index],reading.tables[address.table][address.row][index]))));
+    return choice<0?null:{choice:choice as 0|1,differences};
+}
 export function attemptReadings(raw:[string,string],target:FragmentTarget){
     try{
         const first=response(JSON.parse(raw[0]),target),second=response(JSON.parse(raw[1]),target);
@@ -178,7 +204,11 @@ export function verifyStoredFragmentProof(value:unknown,scope:ReadingScope,unit:
                 if(!both||!matchingPrintedWitnesses(match,pair.values[match.choice],both.values))return null;
             }else if(typeof witness.raw!=='string'||Buffer.byteLength(witness.raw)>65536||!confirmPositionedReading(match,JSON.parse(witness.raw)))return null;
             choice=match.choice;
-        }else if(!sameWitnessText(...pair.values))return null;
+        }else if(!sameWitnessText(...pair.values)){
+            const staged=stagedTextWitness(pair.values,base,target,unit);
+            if(!staged)return null;
+            choice=staged.choice;
+        }
         const chosen=pair.values[choice],original=primaryFragmentReading(unit,base)!;
         const targetValue=fragmentBlocks(original).find(b=>fragmentAddressKey(b.address)===fragmentAddressKey(target.address))?.value;
         if(chosen===undefined||targetValue===undefined||canonicalFragmentJson(chosen)!==canonicalFragmentJson(value.value)
@@ -206,7 +236,7 @@ export function composeFragmentReading(unit:ReadingUnit,base:VerifiedUnit,proofs
     assembled.text=lines.join('\n');const text=unitReadingLiteral(assembled);
     // Extra estimate evidence is useful on a partial page but does not block
     // page completion or change the required targets in a saved reading.
-    const pending=plan.targets.filter(t=>t.reason!==ESTIMATE_CONTEXT_REASON&&!seen.has(t.id));
+    const pending=plan.targets.filter(t=>t.reason!==ESTIMATE_CONTEXT_REASON&&t.reason!==STAGED_ESTIMATE_REASON&&!seen.has(t.id));
     if(!text.trim()&&!base.visualDescription.trim())issues.push('Fragment reading has no source content');
     const uncertainties=[...new Set([...issues,...pending.map(t=>'Fragment pending: '+t.id)])];
     return {...structuredClone(base),text,textHash:digest(text),tables:assembled.tables,complete:uncertainties.length===0,uncertainties,
@@ -238,6 +268,41 @@ export async function verifyFragmentImages(value:VerifiedUnit,unit:ReadingUnit,s
     return true;
 }
 export async function verifyPositionedImage(proof:FragmentProof,unit:ReadingUnit,render:FragmentRenderer,base?:VerifiedUnit):Promise<boolean>{
+    if(proof.target.reason===STAGED_ESTIMATE_REASON){
+        const address=proof.target.address;
+        if(!base||address.kind!=='table-row'||!Array.isArray(proof.value))return false;
+        const readings=base.views.flatMap(view=>view.confirmation?[view.reading,view.confirmation]:[view.reading]);
+        const primary=primaryFragmentReading(unit,base);
+        const header=primary&&agreedEstimateHeader(primary.tables,address.table,readings);
+        if(!header?.columns.stages)return false;
+        const column=header.columns.item;
+        const codes=[...new Set(readings.map(reading=>readEstimateItemCode(reading.tables[address.table][address.row][column])))];
+        const selected=readEstimateItemCode(proof.value[column]);
+        const pair=attemptReadings(proof.raw,proof.target);
+        if(!pair||!selected||!codes.includes(selected))return false;
+        const textWitness=stagedTextWitness(pair.values,base,proof.target,unit);
+        if(codes.length===1&&!textWitness)return true;
+        const lines=await render.positionedLines?.(unit);
+        if(!lines)return false;
+        if(codes.length!==1){
+            if(codes.length!==2||!codes[0]||!codes[1])return false;
+            const match=findPositionedDifference(codes[0],codes[1],lines,proof.rect);
+            if(!match||codes[match.choice]!==selected)return false;
+        }
+        if(textWitness){
+            const row=lines.filter(line=>fragmentValuesEqual(line.text,selected));
+            if(row.length!==1)return false;
+            const selectedRow=proof.value;
+            const position=row[0].rect,region=proof.rect;
+            for(const index of textWitness.differences){
+                const matches=lines.filter(({text,rect})=>fragmentValuesEqual(text,selectedRow[index])
+                    &&Math.abs(rect.y-position.y)<Math.max(rect.height,position.height));
+                if(matches.length!==1)return false;
+                const {rect}=matches[0];
+                if(rect.x<region.x||rect.x+rect.width>region.x+region.width||rect.y<region.y||rect.y+rect.height>region.y+region.height)return false;
+            }
+        }
+    }
     const correction=proof.correction;
     if(correction){
         const pair=attemptReadings(proof.raw,proof.target),lines=await render.positionedLines?.(unit);

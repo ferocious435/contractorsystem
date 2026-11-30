@@ -318,3 +318,51 @@ test('all stable priced rows can be confirmed when the diagram leaves the page p
  assert.deepEqual(targets.map(target=>target.address.row),[1,2,3]);
  assert.ok(targets.every(target=>target.anchors.map(anchor=>anchor.address.row).join(',')==='0,4'));
 });
+
+test('attests a priced row when independent readers group its printed total differently', async () => {
+ const {unit,base}=fixture(),view=base.views[0];
+ const header=['סה"כ','תוספת רווח קבלני','מחיר יחידה לאחר הנחה','אחוז הנחה(עפ"י החוזה)','סה"כ',
+  'מחיר יחידה','כמות חוזה','יחידה','תיאור עבודה','תאור סעיפים',"מס' סעיף",'חוזה / מחירון',"מס'"];
+ const row=['₪ 15,192.58','12.00%','₪ 13,564.80','-20.00%','₪ 16,956.00','₪ 15.70','1,080.00','מ"ר',
+  'עבודה','פירוק משטח בטון','51.01.1110','מחירון א','1'];
+ const request=['סה"כ לבקשה : ₪ 15,192.58'];
+ const quote=['₪ 15,192.58','סה"כ להצעת מחיר:'];
+ const blank=Array(header.length).fill('');
+ const pad=values=>values.concat(Array(header.length-values.length).fill(''));
+ view.reading.text=view.confirmation.text='Printed estimate';
+ view.reading.tables=[[header,row,blank],[request],[quote]];
+ view.confirmation.tables=[[header,row.with(10,'51.01.110'),blank,pad(request),pad(quote)]];
+ view.reading.uncertainties=['The independent diagram annotation is unclear'];
+ base.tables=structuredClone(view.reading.tables);
+ base.text=unitReadingLiteral(view.reading);
+ base.textHash=view.textHash=digest(base.text);
+ view.confirmationHash=digest(unitReadingLiteral(view.confirmation));
+ const plan=contracts.planFragmentTargets(unit,base);
+ const target=plan.targets.find(candidate=>candidate.reason===contracts.STAGED_ESTIMATE_REASON);
+ assert.deepEqual(target.anchors.map(anchor=>anchor.id),['table:0:row:0','table:2:row:0']);
+ const {proof,image}=exampleProof(unit,base,target,row);
+ assert.ok(proofs.verifyFragmentProof(proof,scope,unit,base,target,image));
+ assert.equal(proofs.composeFragmentReading(unit,base,[proof],scope).complete,false);
+ const physical={text:row[10],rect:{x:0.3,y:0.3,width:0.04,height:0.02},objectIndex:1,rotation:0};
+ const renderer=Object.assign(async()=>image,{positionedLines:async()=>[physical]});
+ assert.equal(await proofs.verifyPositionedImage(proof,unit,renderer,base),true);
+ const mistaken=exampleProof(unit,base,target,row.with(10,'51.01.110')).proof;
+ assert.equal(await proofs.verifyPositionedImage(mistaken,unit,renderer,base),false);
+ const differentDescription=exampleProof(unit,base,target,row.with(9,'פירוק משטחי בטון')).proof;
+ const alternate=structuredClone(differentDescription.readings[0]);
+ alternate.blocks[2].value[1]=':סה"כ להצעת מחיר';
+ const raw=[JSON.stringify(alternate),proof.raw[1]];
+ const pair=proofs.attemptReadings(raw,target);
+ const confirmed={...proof,raw,readings:pair.readings,value:pair.values[1]};
+ assert.ok(proofs.verifyFragmentProof(confirmed,scope,unit,base,target,image));
+ assert.equal(await proofs.verifyPositionedImage(confirmed,unit,renderer,base),false);
+ renderer.positionedLines=async()=>[physical,{...physical,text:row[9],objectIndex:2,rect:{...physical.rect,x:0.1}}];
+ assert.equal(await proofs.verifyPositionedImage(confirmed,unit,renderer,base),true);
+ const wrongAmount=exampleProof(unit,base,target,row.with(0,'₪ 15,192.57')).proof;
+ assert.equal(proofs.stagedTextWitness([wrongAmount.value,row],base,target,unit),null);
+ renderer.positionedLines=async()=>[physical,{...physical,objectIndex:2}];
+ assert.equal(await proofs.verifyPositionedImage(proof,unit,renderer,base),false);
+
+ view.confirmation.tables[0][4][0]='₪ 15,192.59';
+ assert.equal(contracts.planFragmentTargets(unit,base).targets.some(candidate=>candidate.reason===contracts.STAGED_ESTIMATE_REASON),false);
+});

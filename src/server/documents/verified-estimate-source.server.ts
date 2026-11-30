@@ -6,6 +6,7 @@ import type {SupabaseClient} from '@supabase/supabase-js';
 import {downloadDocumentBuffer} from '@/utils/document-storage';
 import {getCurrentDocumentReading,resolveReadingVersion} from '@/utils/document-reading-history';
 import {calculateVerifiedEstimate,type VerifiedEstimate} from '@/utils/verified-estimate';
+import {agreedStagedEstimate,primaryFragmentReading,STAGED_ESTIMATE_REASON} from '@/utils/visual-fragment-contracts';
 import {buildVisualSourceManifest} from '@/utils/visual-source-manifest';
 import type {OwnedSourceDocument, ReadingAssembly, ReadingScope} from '@/utils/visual-source-reading';
 import type {LetterSourceRef} from '@/utils/letter-draft-types';
@@ -105,6 +106,8 @@ export async function loadVerifiedEstimates(client: SupabaseClient, documents: O
                 const saved=retainedFragmentComposition(version.units?.find(value=>value.unitId===unit.id),unit,readingScope);
                 if(!saved?.composition)continue;
                 const tables=saved.tables.map(table=>table.map((_,index)=>({index,cells:null as string[]|null})));
+                const primary=primaryFragmentReading(unit,saved);
+                const observations=saved.views.flatMap(view=>view.confirmation?[view.reading,view.confirmation]:[view.reading]);
                 const sourcesByTable=new Map<number,Map<number,EstimateSource>>();
                 const images=new Map<string,Awaited<ReturnType<typeof render>>>();
                 for(const proof of saved.composition.proofs) {
@@ -126,9 +129,20 @@ export async function loadVerifiedEstimates(client: SupabaseClient, documents: O
                     if(!group){group=new Map();sourcesByTable.set(address.table,group);}
                     tables[address.table][address.row].cells=proof.value;
                     group.set(address.row,rowSource(proof.value,target.id,(proof.positioned??proof.correction)?.image.sha256??proof.image.sha256));
+                    if(target.reason===STAGED_ESTIMATE_REASON&&primary){
+                        const layout=agreedStagedEstimate(primary,address.table,observations);
+                        const footer=target.anchors.find(anchor=>anchor.id===layout?.footer.id);
+                        if(layout&&footer&&Array.isArray(footer.value)){
+                            const rows=tables[address.table];
+                            rows.splice(layout.end,rows.length-layout.end,{index:layout.end,cells:footer.value});
+                            for(const row of layout.blankRows)rows[row].cells=primary.tables[address.table][row];
+                            group.set(layout.end,rowSource(footer.value,target.id,proof.image.sha256));
+                        }
+                    }
                     // An agreed locator row was transcribed in both targeted observations and is
                     // identified by that same proof. Reuse it for the printed subtotal check.
-                    for(const anchor of proof.positioned||proof.correction?[]:target.anchors) {
+                    const anchors=target.reason===STAGED_ESTIMATE_REASON?target.anchors.slice(0,1):target.anchors;
+                    for(const anchor of proof.positioned||proof.correction?[]:anchors) {
                         const a=anchor.address;
                         if(a.kind!=='table-row'||a.table!==address.table||!Array.isArray(anchor.value)||group.has(a.row))continue;
                         tables[a.table][a.row].cells=anchor.value;
@@ -156,7 +170,12 @@ export async function loadVerifiedEstimates(client: SupabaseClient, documents: O
 export function renderVerifiedEstimate(estimate: SourcedEstimate): string {
     const currency=new Intl.NumberFormat('he-IL',{minimumFractionDigits:2,maximumFractionDigits:2});
     const value=(amount:number)=>currency.format(amount)+' ₪';
-    const rows=estimate.rows.map(row=>`${row.itemCode} · ${row.description.replace(/\s+/gu,' ').trim()} · ${row.quantity} ${row.unit} × ${value(row.unitPrice)} = ${value(row.lineTotal)}`);
+    const rows=estimate.rows.map(row=>{
+        const heading=`${row.itemCode} · ${row.description.replace(/\s+/gu,' ').trim()} · ${row.quantity} ${row.unit==='m2'?'מ״ר':row.unit} × ${value(row.unitPrice)}`;
+        const adjustment=row.adjustment;
+        if(!adjustment)return `${heading} = ${value(row.lineTotal)}`;
+        return `${heading} = ${value(adjustment.baseTotal)} · לאחר הנחה של ${adjustment.discountPercent}%: ${value(adjustment.discountedTotal)} · לאחר תוספת רווח קבלני של ${adjustment.markupPercent}%: ${value(row.lineTotal)}`;
+    });
     const vat=estimate.vatBasis==='EXCL'?'לפני מע״מ':estimate.vatBasis==='INCL'?'כולל מע״מ כפי שמופיע במקור':'בסיס מע״מ לא צוין בטבלה';
     return [`תחשיב בהצעת הקבלן · ${estimate.title} · עמוד ${estimate.page}`,...rows,
         `${estimate.complete?'סה״כ ההצעה':'סכום השורות המאומתות בלבד'} · ${value(estimate.subtotal)} · ${vat}`].join('\n');

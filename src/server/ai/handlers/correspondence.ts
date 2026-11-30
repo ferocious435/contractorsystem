@@ -12,7 +12,9 @@ export async function executeCorrespondence(payload:JsonObject,execution:AiExecu
         const sourceRefs=sources.flatMap(source=>source.fragment?[{...source,fragment:{...source.fragment,generationJobId:execution.jobId}}]:[]);
         const letter=[`לכבוד: ${payload.recipient||'הנמען'}`,`פרויקט: ${context.project.name}`,`הנדון: ${payload.subject||'פנייה לבירור'}`,
             'שלום רב,\nנבקש לבדוק את בסיס התחשיב שלהלן ולאשר בכתב את הכמויות והמחירים הרלוונטיים.',
-            renderVerifiedEstimate(estimate),'נודה להבהרה בכתב בדבר האישור ותנאי החישוב.\nבברכה,'].join('\n\n');
+            renderVerifiedEstimate(estimate),
+            estimate.rows.some(row=>row.adjustment)?'נודה לאישור בכתב של תחולת התעריף ותנאי החישוב, לרבות בסיס המע״מ.\nבברכה,':
+                'נודה להבהרה בכתב בדבר האישור ותנאי החישוב.\nבברכה,'].join('\n\n');
         return {result:{success:true,purpose:'correspondence',formatVersion:'correspondence-v2',letter,sourceRefs,estimate,
             readingGaps:context.unverified,omittedDocuments:context.omittedCount} as unknown as JsonValue,effects:[]};
     }
