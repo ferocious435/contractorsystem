@@ -6,6 +6,7 @@ import {validateWritingResult,renderWritingSources,type WritingFacts,type Writin
 import {BusinessAiError,record,type AiExecutionContext,type AiJobHandler,type JsonObject} from '../contracts';
 import {getAiJobStore} from '../jobs.server';
 import {consultantDisplay} from '@/utils/consultant-result';
+import {renderVerifiedEstimate} from '@/server/documents/verified-estimate-source.server';
 type HistoryMessage={role:'user'|'assistant';content:string};
 async function loadHistory(execution:AiExecutionContext):Promise<HistoryMessage[]>{
     const store=getAiJobStore(),current=await store.readOwned(execution.ownerId,execution.projectId,execution.jobId);
@@ -14,7 +15,7 @@ async function loadHistory(execution:AiExecutionContext):Promise<HistoryMessage[
     return jobs.filter(job=>job.state==='SUCCEEDED').reverse().flatMap(job=>record(job.result)&&typeof job.result.question==='string'&&typeof job.result.response==='string'
         ?[{role:'user' as const,content:job.result.question},{role:'assistant' as const,content:consultantDisplay(job.result).content}]:[]).slice(-12);
 }
-export function createConsultantHandler({load=(execution,question,previousQuestion)=>loadProjectWritingContext(createAdminClient(),execution.projectId,execution.ownerId,question,previousQuestion,{includeTopicHistory:true}),history=loadHistory}:{load?:(execution:AiExecutionContext,question:string,previousQuestion:string)=>Promise<ProjectWritingContext>;history?:(execution:AiExecutionContext)=>Promise<HistoryMessage[]>}={}):AiJobHandler{return {
+export function createConsultantHandler({load=(execution,question,previousQuestion)=>loadProjectWritingContext(createAdminClient(),execution.projectId,execution.ownerId,question,previousQuestion,{includeTopicHistory:true,includeVerifiedEstimates:true}),history=loadHistory}:{load?:(execution:AiExecutionContext,question:string,previousQuestion:string)=>Promise<ProjectWritingContext>;history?:(execution:AiExecutionContext)=>Promise<HistoryMessage[]>}={}):AiJobHandler{return {
     validate(raw){if(!record(raw)||Object.keys(raw).some(key=>!['question','messages'].includes(key))||('question' in raw&&'messages' in raw))throw new BusinessAiError('AI_INPUT_INVALID',undefined,400);
         let question=raw.question;
         if('messages' in raw){if(!Array.isArray(raw.messages)||!raw.messages.length||raw.messages.length>100||raw.messages.some(message=>!record(message)||!['user','assistant'].includes(String(message.role))||typeof message.content!=='string'||!message.content.trim()||message.content.length>8000)||raw.messages.at(-1)?.role!=='user')throw new BusinessAiError('AI_INPUT_INVALID',undefined,400);question=raw.messages.at(-1).content;}
@@ -24,6 +25,17 @@ export function createConsultantHandler({load=(execution,question,previousQuesti
         const previousQuestion=previous.filter(message=>message.role==='user').slice(-2).map(message=>message.content).join('\n');
         const context=await load(execution,question,previousQuestion);if(context.project.id!==execution.projectId)throw new BusinessAiError('AI_ACCESS_DENIED',undefined,403);
         const sources=context.sources.filter(source=>source.basis==='DOCUMENT'&&source.status==='VERIFIED'&&source.quote);
+        const estimate=context.estimates?.[0];
+        const asksForAuthority=/תנאי\s+(?:תשלום|חוזה)|(?:אישור|הוראה)\s+(?:סופי|כתובה)|פרק\s+\d|payment\s+terms|contract\s+conditions|условия\s+оплаты|условия\s+договора/iu.test(question);
+        if(estimate&&!asksForAuthority){
+            const verifiedSources=sources.filter(source=>source.fragment);
+            const response=[renderVerifiedEstimate(estimate),
+                'הסכום מתאר את הצעת הקבלן. נדרש מקור נפרד לאישור, לתנאי התשלום ולתחולת התעריף.'].join('\n\n');
+            const details=[renderWritingSources(verifiedSources),
+                ...context.unverified.map(source=>source.reason)].join('\n\n');
+            return {result:{success:true,question,response,details,displayVersion:'consultant-v2',estimate,
+                sourceIds:verifiedSources.map(source=>source.sourceId),answeredAt:new Date().toISOString()} as unknown as JsonObject,effects:[]};
+        }
         const facts:WritingFacts={kind:'consultant',projectName:context.project.name,userText:[...previous.filter(message=>message.role==='user').map(message=>message.content),question].join('\n'),sources,
             unverifiedSourceLabels:context.unverified.flatMap(source=>source.title?[source.title]:[])};
         const list={type:'array',items:{type:'string'}},ids=sources.length?{type:'array',items:{type:'string',enum:sources.map(source=>source.sourceId)}}:{type:'array',maxItems:0,items:{type:'string'}};
@@ -38,10 +50,10 @@ export function createConsultantHandler({load=(execution,question,previousQuesti
         const details=[...(boqDetails?['שורות כתב כמויות שמורות:\n'+boqDetails]:[]),parsed.sourceIds.length?'מקורות שמורים:\n'+renderWritingSources(sources.filter(source=>parsed.sourceIds.includes(source.sourceId))):'לא נמצא מקור מאומת לציטוט עבור השאלה הזו.',
             ...(gaps.length?['מה לא אומת:\n'+gaps.join('\n')]:[]),
             'נתונים כספיים שמורים — כלל הפרויקט:\n'+`חוזה בסיס לפני מע״מ: ${amount(context.money.baseNet)}\nתמחורי חריגים מלאים כולל מע״מ: ${amount(variations.totalInclVat)}\nמלאים: ${variations.readyCount} · חסרים: ${variations.incompleteCount} · חלופות: ${variations.alternativeCount}\nאין בכך אישור לתשלום.`].join('\n\n');
-        const response=[parsed.body,...(parsed.unknowns?.length?['מה נדרש לברר:\n'+parsed.unknowns.join('\n')]:[]),
+        const response=[parsed.body,...(estimate?[renderVerifiedEstimate(estimate)]:[]),...(parsed.unknowns?.length?['מה נדרש לברר:\n'+parsed.unknowns.join('\n')]:[]),
             ...(gaps.length?['ההקשר מוגבל לחומר שנקרא ונבחר. פירוט המקורות והמגבלות זמין בנפרד.']:[]),
             ...(parsed.nextActions?.length?['צעדים מוצעים:\n'+parsed.nextActions.join('\n')]:[])].join('\n\n');
-        return {result:{success:true,question,response,details,displayVersion:'consultant-v2',sourceIds:parsed.sourceIds,answeredAt:new Date().toISOString(),...(context.boqRows?.length?{boqRows:context.boqRows}:{})} as JsonObject,effects:[]};
+        return {result:{success:true,question,response,details,displayVersion:'consultant-v2',sourceIds:parsed.sourceIds,answeredAt:new Date().toISOString(),...(context.boqRows?.length?{boqRows:context.boqRows}:{}),...(estimate?{estimate}:{})} as unknown as JsonObject,effects:[]};
     }
 };}
 export const consultantHandler=createConsultantHandler();

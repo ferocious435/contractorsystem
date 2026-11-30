@@ -10,6 +10,7 @@ import type {ReadingLocation} from './visual-source-reading';
 import {selectWritingTopicContext, type WritingTopicSelection} from './writing-topic-context';
 import {anchorSourceRange} from './radar-evidence-assessment';
 import {selectConsultantBoqRows,type ConsultantBoqDocument,type ConsultantBoqRow} from './consultant-boq';
+import {loadVerifiedEstimates,type SourcedEstimate} from '@/server/documents/verified-estimate-source.server';
 export class ProjectWritingError extends Error {constructor(readonly code:string,readonly status:number,message:string){super(message);}}
 export async function ownedWritingProject(client: SupabaseClient, projectId: string, userId: string) {
     const {data, error} = await client.from('projects').select('*').eq('id', projectId).eq('contractor_id', userId).maybeSingle();
@@ -24,6 +25,7 @@ export interface ProjectWritingContext {
     money: {scope: 'PROJECT'; baseNet: number | null; variations: IndividualPricingSummary};
     omittedCount: number;
     boqRows?:ConsultantBoqRow[];
+    estimates?:SourcedEstimate[];
     visualContext?:Array<{documentId:string;title:string|null;textHash:string;description:string;location:ReadingLocation}>;
 }
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
@@ -32,7 +34,7 @@ export async function savedProjectDocuments(client: SupabaseClient, projectId: s
     const result: WritingDocument[] = []; let expected: number | null = null;
     for (let start = 0; ; start += 1000) {
         const {data, error, count} = await client.from('documents')
-            .select('id,project_id,title,category,doc_type,extracted_text,extracted_text_hash,parsed_json,ocr_status,storage_path,file_url,content_hash,created_at,deleted_at', {count: 'exact'})
+            .select('id,project_id,title,category,extracted_text,extracted_text_hash,parsed_json,ocr_status,storage_path,file_url,content_hash,created_at,deleted_at', {count: 'exact'})
             .eq('project_id', projectId).is('deleted_at', null).order('id').range(start, start + 999);
         if (error) throw error;
         if (!Array.isArray(data) || !Number.isSafeInteger(count) || count! < 0 || (expected !== null && expected !== count)
@@ -62,7 +64,7 @@ async function savedLedgerRows(client: SupabaseClient, projectId: string): Promi
     return result;
 }
 /** Reads saved data only. A context excerpt never establishes contractual authority. */
-export async function loadProjectWritingContext(client: SupabaseClient, projectId: string, userId: string, question: string, previousQuestion = '', options: {includeTopicHistory?: boolean} = {}): Promise<ProjectWritingContext> {
+export async function loadProjectWritingContext(client: SupabaseClient, projectId: string, userId: string, question: string, previousQuestion = '', options: {includeTopicHistory?: boolean;includeVerifiedEstimates?:boolean} = {}): Promise<ProjectWritingContext> {
     const project = await ownedWritingProject(client, projectId, userId);
     const [documents, rows] = await Promise.all([
         savedProjectDocuments(client, projectId),
@@ -70,6 +72,7 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
     ]);
     const unverified: ProjectWritingContext['unverified'] = [];
     const current=new Map(documents.map(document=>[document.id,getCurrentDocumentReading(document)]));
+    const estimates=options.includeVerifiedEstimates?await loadVerifiedEstimates(client,documents,{ownerId:userId,projectId},question):[];
     const readable = documents.filter(document => assessDocumentSourceReadiness(document).canCompare);
     // The latest question chooses its own excerpts. Earlier topics are fallback
     // context for follow-ups; combining them could clip away the current subject.
@@ -119,6 +122,10 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
     const candidates = topic ? [...topicCandidates.slice(0,8), ...boqCandidates, ...topicCandidates.slice(8), ...generalCandidates.filter(candidate => candidate.priority === 0),
         ...previousTopicCandidates, ...generalCandidates.filter(candidate => candidate.priority > 0)] : [...boqCandidates,...generalCandidates];
     const sources: ProjectWritingContext['sources'] = []; const seen = new Set<string>(); let characters = 0;
+    for(const source of estimates.flatMap(estimate=>estimate.sources)){
+        sources.push({...source,sourceId:'S'+(sources.length+1)});
+        characters+=source.quote?.length??0;
+    }
     for (const {document, anchor} of candidates) {
         const key = JSON.stringify([document.id, anchor.start, anchor.end]);
         if (seen.has(key)) continue;
@@ -155,6 +162,7 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
         throw new ProjectWritingError('LOCAL_CONTEXT_INCOMPLETE', 503, 'סכום הפרויקט גדול מטווח הדיוק הכספי שניתן לאמת. יש לבדוק את הנתונים השמורים.');
     }
     return {project: {id: projectId, name: typeof project.name === 'string' ? project.name : ''}, sources, unverified,
+        ...(estimates.length?{estimates}:{}),
         money: {scope: 'PROJECT', baseNet, variations},visualContext,
         ...(options.includeTopicHistory?{boqRows:boqRows.filter(row=>sources.some(source=>source.documentId===row.documentId&&source.quote?.includes(row.quote)))}:{}),
         omittedCount: Math.max(0, documents.length - new Set([...sources.map(source => source.documentId), ...visualContext.map(source=>source.documentId),...unverified.map(source => source.documentId)]).size)};

@@ -6,12 +6,23 @@ const {loadProjectWritingContext}=await import('../src/utils/project-writing-con
 const {createConsultantHandler}=await import('../src/server/ai/handlers/consultant.ts');
 const owner='10000000-0000-4000-8000-000000000001',project='30000000-0000-4000-8000-000000000003';
 const doc=(id,text,title='פרוטוקול.txt')=>({id,project_id:project,title,extracted_text:text,ocr_status:'COMPLETED',deleted_at:null});
-function clientFor(documents){
+function clientFor(documents, documentColumns){
  return {from(table){let start=0,end=Infinity,single=false;const filters=[];
-  const q={select(){return q;},eq(k,v){filters.push([k,v]);return q;},is(k,v){filters.push([k,v]);return q;},order(){return q;},range(a,b){start=a;end=b;return q;},maybeSingle(){single=true;return q;},
-   then(yes,no){const all=(table==='projects'?[{id:project,contractor_id:owner,name:'פרויקט',budget:null}]:table==='documents'?documents:[]).filter(row=>filters.every(([k,v])=>row[k]===v));return Promise.resolve({data:single?all[0]??null:all.slice(start,end+1),count:all.length,error:null}).then(yes,no);}};
+  let unavailableColumn;
+  const q={select(columns){if(table==='documents'&&documentColumns)unavailableColumn=columns.split(',').find(column=>!documentColumns.has(column));return q;},eq(k,v){filters.push([k,v]);return q;},is(k,v){filters.push([k,v]);return q;},order(){return q;},range(a,b){start=a;end=b;return q;},maybeSingle(){single=true;return q;},
+   then(yes,no){if(unavailableColumn)return Promise.resolve({data:null,error:{code:'42703',message:'Unknown document column '+unavailableColumn}}).then(yes,no);
+    const all=(table==='projects'?[{id:project,contractor_id:owner,name:'פרויקט',budget:null}]:table==='documents'?documents:[]).filter(row=>filters.every(([k,v])=>row[k]===v));return Promise.resolve({data:single?all[0]??null:all.slice(start,end+1),count:all.length,error:null}).then(yes,no);}};
   return q;}};
 }
+test('consultant and ordinary letters can load a project with the migrated documents schema',async()=>{
+ const columns=new Set('id,project_id,title,category,extracted_text,extracted_text_hash,parsed_json,ocr_status,storage_path,file_url,content_hash,created_at,deleted_at'.split(','));
+ const quote='מת״מ מאושר עקרונית בכפוף לנספח חתום.';
+ const client=clientFor([doc('instruction',quote)],columns);
+ for(const includeTopicHistory of [true,false]){
+  const context=await loadProjectWritingContext(client,project,owner,'מה נדרש לאישור מת״מ?','',{includeTopicHistory});
+  assert.equal(context.sources[0]?.quote,quote);
+ }
+});
 test('a relevant saved source beyond the first database page is available to the question',async()=>{
  const documents=Array.from({length:1000},(_,i)=>doc('doc-'+i,'אין שינויים בגינון.'));
  documents.push(doc('doc-mtm','שינוי מת״מ מותנה בנספח חתום ובאישור בכתב.'));

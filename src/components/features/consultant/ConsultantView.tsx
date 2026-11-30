@@ -7,6 +7,7 @@ import {Feedback} from '@/components/ui/titanium/Feedback';
 import {Panel} from '@/components/ui/titanium/Panel';
 import type {Message} from '../AIConsultant';
 import {ConsultantBoqRows} from './ConsultantBoqRows';
+import {EvidenceSourceLinks} from '../EvidenceSourceLinks';
 import type {ConversationBoqComparisons} from './boqSources';
 
 interface ConsultantViewProps {
@@ -35,7 +36,9 @@ export function ConsultantView({projectId,comparisons,messages,input,isLoading,c
                     <header className="ti-consultant-message__meta"><span>{message.role==='user'?<User size={16} aria-hidden="true"/>:<Bot size={16} aria-hidden="true"/>}{message.role==='user'?'אני':'העוזר'}</span><time dateTime={message.timestamp.toISOString()}>{message.role==='assistant'?'תאריך תשובה: ':''}<bdi dir="ltr">{message.timestamp.toLocaleDateString('he-IL')} {message.timestamp.toLocaleTimeString('he-IL',{hour:'2-digit',minute:'2-digit'})}</bdi></time></header>
                     {errorIndexes.includes(index)?<Feedback tone="danger"><p className="ti-consultant-message__content" dir="auto">{message.content}</p></Feedback>:<p className="ti-consultant-message__content" dir="auto">{message.content}</p>}
                     {projectId&&message.role==='assistant'&&!!message.boqRows?.length&&<ConsultantBoqRows projectId={projectId} rows={message.boqRows} comparisons={message.jobId?comparisons?.jobs[message.jobId]:undefined} comparisonUnavailable={comparisons?.available===false}/>}
-                    {message.details&&<details className="ti-source-text"><summary>מקורות ומגבלות הקריאה</summary><pre style={{whiteSpace:'pre-wrap'}} dir="auto">{message.details}</pre></details>}
+                    {message.details&&<details className="ti-source-text"><summary>מקורות ומגבלות הקריאה</summary><pre style={{whiteSpace:'pre-wrap'}} dir="auto">{message.details}</pre>
+                        {projectId&&message.estimateSources?.map((source,index)=><section key={index}><p className="ti-meta">{source.title} · עמוד {source.pageLabel}</p><pre style={{whiteSpace:'pre-wrap'}}>{source.quote}</pre><EvidenceSourceLinks projectId={projectId} source={source}/></section>)}
+                    </details>}
                 </article>)}
                 {isLoading&&<Feedback aria-live="polite"><span className="ti-spinner" aria-hidden="true"/>ממתין לתשובת העוזר…</Feedback>}
                 <div ref={messagesEndRef}/>

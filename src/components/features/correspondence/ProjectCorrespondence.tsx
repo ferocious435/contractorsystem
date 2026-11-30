@@ -11,6 +11,7 @@ import {startAiAction,observeAiJob,restoreAiJobs,cancelAiJob} from '@/utils/ai-j
 import {readWritingBuffer,writeWritingBuffer} from '@/utils/writing-work-buffer';
 import {record,validUuid,type JobDto} from '@/server/ai/contracts';
 import type {LetterSourceRef} from '@/utils/letter-draft-types';
+import {EvidenceSourceLinks} from '../EvidenceSourceLinks';
 import {checkedCorrespondenceResult as checkedResult,generationIdentityAfterFailure,type CorrespondenceResult as Generated} from '@/utils/correspondence-result';
 import {TONE_OPTIONS} from '../smart-letter/constants';
 import {fetchSavedCorrespondence,writeSavedCorrespondence,isSavedCorrespondence,type SavedCorrespondence as Saved} from '@/utils/correspondence-client';
@@ -109,7 +110,7 @@ export function ProjectCorrespondence({projectId}:{projectId:string}){
             {!readiness?.available&&<p className="ti-meta">{readiness===null?'בודק את זמינות העוזר…':'העוזר אינו זמין כרגע.'} אפשר להמשיך לכתוב ולשמור ידנית; בחירת העוזר נמצאת בהגדרות המערכת.</p>}
             {pending&&<Feedback>קיימת הצעה מוכנה. הטקסט הנוכחי נשמר.<Button onClick={()=>apply(pending)} disabled={busy||readOnly}>הצגת ההצעה במכתב</Button></Feedback>}
             <div className="ti-field"><label htmlFor={textId} className="ti-field__label">תוכן המכתב</label><textarea id={textId} className="ti-input" rows={18} value={text} maxLength={100000} readOnly={readOnly} onChange={e=>{changed();setText(e.target.value);}}/></div>
-            {sources.length>0&&<details className="ti-source-text"><summary>מקורות המכתב ({sources.length})</summary>{sources.map((source,index)=><section key={index}><h3 className="ti-section-title">{source.title||'מקור שמור'}</h3><p className="ti-meta">קטע מהמקור שנבחר להכנת המכתב</p><pre style={{whiteSpace:'pre-wrap'}}>{source.quote}</pre>{source.documentId&&<a className="ti-button ti-button--secondary" target="_blank" rel="noreferrer" href={'/api/documents/file?'+new URLSearchParams({projectId,documentId:source.documentId})}>פתיחת המקור המלא</a>}</section>)}</details>}
+            {sources.length>0&&<details className="ti-source-text"><summary>מקורות המכתב ({sources.length})</summary>{sources.map((source,index)=><section key={index}><h3 className="ti-section-title">{source.title||'מקור שמור'}</h3><p className="ti-meta">{source.fragment?`שורה מאומתת בעמוד ${source.pageLabel} · קריאת העמוד עשויה להיות חלקית`:'קטע מהמקור שנבחר להכנת המכתב'}</p><pre style={{whiteSpace:'pre-wrap'}}>{source.quote}</pre><EvidenceSourceLinks projectId={projectId} source={source}/></section>)}</details>}
             <div className="ti-actions"><Button variant="primary" pending={busy&&!generating} busyLabel="שומר טיוטה…" disabled={busy||readOnly||!dirty||!subject.trim()||!text.trim()} onClick={()=>void save()}>שמירת טיוטה</Button><Button disabled={busy||!text.trim()} onClick={()=>setPrinting(true)}>תצוגת הדפסה</Button><CorrespondenceDownload subject={subject} text={text} disabled={busy}/>
                 {saved&&<Button disabled={busy||dirty||readOnly} onClick={()=>setSentOpen(true)}>{readOnly?'סומן כנשלח ידנית':'סימון כנשלח'}</Button>}</div>
             <p className="ti-meta">שמירה אינה שולחת את המכתב. לאחר שליחה מחוץ למערכת אפשר לסמן זאת בנפרד.</p>

@@ -6,6 +6,7 @@ export interface LetterSourceRef {
     pageLabel: string | null;
     quote: string | null;
     textHash?: string;
+    fragment?: {sourceHash: string; unitId: string; targetId: string; imageHash: string; proofHash: string; generationJobId?: string};
     basis: 'DOCUMENT' | 'MANUAL';
     status: 'VERIFIED' | 'REQUIRES_VERIFICATION';
     manualNote: string | null;

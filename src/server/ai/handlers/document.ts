@@ -20,6 +20,7 @@ import {isReferenceDocument} from '@/utils/contract-document-hierarchy';
 import {BusinessAiError,record,validUuid,type AiJobHandler,type JsonObject,type PreparedAiResult} from '../contracts';
 import {createProjectEffectClient} from '../project-effects.server';
 import {getCodexClient,getRuntimeDirectory} from '../codex-client.server';
+import {estimateProofAttestations} from '@/server/documents/verified-estimate-source.server';
 type SavedReading=PreparedDocumentAnalysisInput&{title:string};
 const digest=(value:string|Buffer)=>createHash('sha256').update(value).digest('hex');
 export {preserveStableDocumentText};
@@ -68,7 +69,9 @@ export function createDocumentHandler({database=createAdminClient,download=downl
         const staged=visual?await stageDocumentReading({client,document,file,execution}):null;
         if(staged)document=staged.document;
         const effects=async()=>{const values=await transaction.effects();if(values.some(e=>e.type!=='DOCUMENT_ANALYSIS'||e.targetId!==document.id))throw new BusinessAiError('AI_EFFECT_INVALID');return values;};
-        if(operation==='read_source')return {result:{success:staged!.reading.verification.complete,partial:!staged!.reading.verification.complete,readingSaved:true,cached:staged!.cached,documentId:document.id,ai_status:document.ai_status??'PENDING',textHash:staged!.reading.textHash,readUnits:staged!.reading.verification.expectedUnits.filter(u=>u.status==='READ').length,totalUnits:staged!.reading.verification.expectedUnits.length},effects:await effects()};
+        if(operation==='read_source')return {result:{success:staged!.reading.verification.complete,partial:!staged!.reading.verification.complete,readingSaved:true,cached:staged!.cached,documentId:document.id,ai_status:document.ai_status??'PENDING',textHash:staged!.reading.textHash,
+            sourceHash:staged!.reading.verification.sourceHash,estimateFragments:await estimateProofAttestations(staged!.reading,runtimeDir),
+            readUnits:staged!.reading.verification.expectedUnits.filter(u=>u.status==='READ').length,totalUnits:staged!.reading.verification.expectedUnits.length},effects:await effects()};
         const prepared=staged?makeTextInput(file,'codex_visual_source_reading',String(document.extracted_text||''),{readingVerification:staged.reading.verification,visualDescriptions:staged.reading.visualDescriptions,requiresReview:!staged.reading.verification.complete})
             :preserveStableDocumentText(await prepare(file,String(document.title||'')),document,digest(file));await execution.checkActive();
         if(prepared.kind==='direct'&&!prepared.mimeType.startsWith('image/'))throw new BusinessAiError('AI_INPUT_UNSUPPORTED',undefined,422);
