@@ -7,11 +7,12 @@ import {BusinessAiError,record,validUuid,type AiExecutionContext} from './contra
 import {getRuntimeDirectory} from './codex-client.server';
 import {checkedReadingDirectory,readingUnitInputHash} from './visual-reading-cache.server';
 import {sameReadingRuntimePath} from './reading-runtime-path.server';
+import {checkPrintedRows,confirmedPrintedLines,enlargePrintedRow,printedRowsSchema,renderPrintedRows} from './visual-printed-rows.server';
 import {attemptReadings,canonicalFragmentJson,composeFragmentReading,fragmentBaseHash,preservesAgreedContent,stagedTextWitness,uncertainCorrection,verifyFragmentFocus,verifyFragmentProof,verifyStoredFragmentProof,verifyPositionedImage} from './visual-fragment-proof.server';
 import {findPositionedDifference,confirmPositionedReading,matchingPrintedWitnesses} from '@/server/documents/pdf-positioned-text.server';
 import {findEstimateColumns,readEstimateItemCode,readProposalFooter} from '@/utils/verified-estimate';
 import {normalizeReadingTypography} from '@/utils/visual-source-response';
-import {ESTIMATE_CONTEXT_REASON,STAGED_ESTIMATE_REASON,FRAGMENT_LIMIT,fragmentAddressKey,fragmentBlocks,fragmentResponseSchema,fragmentValuesEqual,planFragmentTargets,
+import {ESTIMATE_CONTEXT_REASON,STAGED_ESTIMATE_REASON,FRAGMENT_LIMIT,fragmentAddressKey,fragmentBlocks,fragmentResponseSchema,fragmentValuesEqual,planFragmentTargets,primaryFragmentReading,
     type FragmentRenderer,type FragmentProof,type FragmentLocator,type FragmentAttempt,type FragmentTarget,type PositionedLine} from '@/utils/visual-fragment-contracts';
 import {validReadingRect,type ReadingScope,type ReadingUnit,type Rect,type RenderedView,type VerifiedUnit} from '@/utils/visual-source-reading';
 
@@ -91,7 +92,7 @@ export async function readTargetedFragments({unit,saved,scope,execution,render,o
     if(!pending.length)return result;
     const root=path.resolve(getRuntimeDirectory()),job=path.join(root,'jobs',execution.jobId),directory=path.join(job,'fragment-read-'+randomUUID());
     await checkedReadingDirectory(root,directory,true);
-    async function imageFile(image:RenderedView){
+    async function imageFile(image:Pick<RenderedView,'bytes'|'sha256'>){
         if(hash(image.bytes)!==image.sha256)throw new BusinessAiError('AI_SOURCE_UNVERIFIED');
         const file=path.join(directory,image.sha256+'.png');
         try{await writeFile(file,image.bytes,{flag:'wx',mode:0o600});}catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;
@@ -99,6 +100,45 @@ export async function readTargetedFragments({unit,saved,scope,execution,render,o
         return file;
     }
     let lines:Promise<PositionedLine[]>|undefined;
+    const attemptedPrintedRows=new Set<string>();
+    async function rereadPrintedRows(attempt:Omit<FragmentAttempt,'reason'>,target:FragmentTarget){
+        if(unit.kind!=='PDF_PAGE'||target.address.kind!=='line'||!attempt.focusImage||attemptedPrintedRows.has(target.id))return null;
+        const original=primaryFragmentReading(unit,saved)?.text.split(/\r?\n/u)[target.address.line];
+        if(!original)return null;
+        const focus=await render(unit,attempt.focusImage.rect);
+        if(!focus||hash(focus.bytes)!==attempt.focusImage.sha256
+            ||canonicalFragmentJson({...focus,bytes:undefined})!==canonicalFragmentJson(attempt.focusImage))return null;
+        const rows=await renderPrintedRows(focus);
+        if(!rows.length)return null;
+        attemptedPrintedRows.add(target.id);
+        const images=await Promise.all(rows.map(imageFile));
+        const instructions=[rules,mixedScriptTranscription,
+            'Transcribe all visible printed text one image per output line in the original order. These images are individual printed rows from one paragraph.',
+            'Copy glyph by glyph, including letters, punctuation, digits and prefixes. In Hebrew distinguish every small yod and vav and count repetitions, including adjacent duplicated letters. Keep each physically printed row as its own item. Do not complete or regularize spelling based on language. If you cannot distinguish a glyph, list the row and uncertainty.',
+        ].join('\n');
+        const raw=async(selected:string[])=>{
+            await execution.checkActive();
+            const reply=await execution.generate({text:instructions+`\nReturn exactly ${selected.length} rows as lines.`,
+                images:selected,outputSchema:structuredClone(printedRowsSchema)});
+            if(Buffer.byteLength(reply)>65_536)throw new BusinessAiError('AI_RESPONSE_TOO_LARGE');
+            await execution.checkActive();
+            return reply;
+        };
+        const printedRows:NonNullable<FragmentProof['printedRows']>={hashes:rows.map(row=>row.sha256),raw:[await raw(images),await raw(images)]};
+        const checked=checkPrintedRows(printedRows,original);
+        if(checked?.recheck.length){
+            const pieces=await Promise.all(checked.recheck.map(index=>enlargePrintedRow(rows[index],checked.first[index])));
+            if(pieces.some(row=>!row.length))return null;
+            const selected=await Promise.all(pieces.flat().map(imageFile));
+            printedRows.recheck={counts:pieces.map(row=>row.length),hashes:pieces.flat().map(piece=>piece.sha256),
+                raw:[await raw(selected),await raw(selected)]};
+        }
+        await writeFile(path.join(job,'fragment-printed-rows-'+randomUUID()+'.json'),JSON.stringify({
+            unitId:unit.id,inputHash:attempt.inputHash,targetId:target.id,focusImage:attempt.focusImage,printedRows,
+        }),{flag:'wx',mode:0o600});
+        const value=confirmedPrintedLines(printedRows,original)?.join(' ');
+        return value?{printedRows,value}:null;
+    }
     async function resolveAttempt(attempt:Omit<FragmentAttempt,'reason'>,target:FragmentTarget,image:RenderedView,narrow:boolean):Promise<FragmentProof|null>{
         const pair=attemptReadings(attempt.raw,target);
         if(!pair||canonicalFragmentJson(attempt.scope)!==canonicalFragmentJson(scope)||attempt.inputHash!==saved.inputHash||attempt.unitId!==unit.id
@@ -107,7 +147,13 @@ export async function readTargetedFragments({unit,saved,scope,execution,render,o
         const proposed={...attempt,version:'visual-fragment-proof-v1',baseEvidenceHash:fragmentBaseHash(saved),readings:pair.readings,value:pair.values[textWitness?.choice??0]};
         const direct=verifyFragmentProof(proposed,scope,unit,saved,target,image);
         if(target.reason===STAGED_ESTIMATE_REASON)return direct&&await verifyPositionedImage(direct,unit,render,saved)?direct:null;
-        if(direct||!narrow||!render.positionedLines)return direct;
+        if(direct||!narrow)return direct;
+        const printed=await rereadPrintedRows(attempt,target);
+        if(printed){
+            const repaired=verifyFragmentProof({...proposed,...printed},scope,unit,saved,target,image);
+            if(repaired)return repaired;
+        }
+        if(!render.positionedLines)return null;
         lines??=render.positionedLines(unit);
         const old=fragmentValuesEqualForCorrection(pair.values)?uncertainCorrection(saved,unit,target,pair.values[0]):null;
         const match=old?findPositionedDifference(old,pair.values[0],await lines,attempt.rect):findPositionedDifference(...pair.values,await lines,attempt.rect);

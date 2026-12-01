@@ -6,6 +6,8 @@ import {retainFragmentProgress} from '../src/server/ai/visual-source-reader.serv
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {readingUnit,unitResponse,digest} from './codex-runtime/visual-reading-fixtures.mjs';
+import sharp from 'sharp';
+import {enlargePrintedRow,renderPrintedRows} from '../src/server/ai/visual-printed-rows.server.ts';
 import {readingUnitInputHash,unitReadingLiteral} from '../src/server/ai/visual-reading-cache.server.ts';
 const load=async file=>import(file).catch(error=>{if(error.code==='ERR_MODULE_NOT_FOUND'&&error.url?.endsWith(file.slice(2)))return {};throw error;});
 const contracts=await load('../src/utils/visual-fragment-contracts.ts'),proofs=await load('../src/server/ai/visual-fragment-proof.server.ts');
@@ -56,6 +58,91 @@ test('literal_composition_keeps_raw_base',()=>{
  assert.deepEqual(result.tables[0][3],['מקטע','כ570','מטר','']);assert.deepEqual(result.tables[0][2],['חפירה','20','מטר','']);
  assert.equal(result.composition.version,'visual-fragment-assembly-v1');assert.equal(result.composition.pending.length,0);assert.equal(result.textHash,digest(result.text));
  assert.equal(call(proofs,'composeFragmentReading',unit,base,[],scope).complete,false);
+});
+test('independent readings of all printed rows repair a missed letter in a saved PDF paragraph',async()=>{
+ const {unit,base}=fixture(),[view]=base.views;
+ const old=['A documented clause for the agreed scope.','The contractor proft is included in 20%.','Its price reference and scope apply.'];
+ const updated=[old[0],old[1].replace('proft','profit'),old[2]];
+ view.reading.text=['Unique clause heading',old.join(' '),'Unique following section'].join('\n');
+ view.confirmation.text=view.reading.text.replace('proft','profi');
+ view.confirmation.tables=structuredClone(view.reading.tables);
+ view.textHash=digest(unitReadingLiteral(view.reading));view.confirmationHash=digest(unitReadingLiteral(view.confirmation));
+ base.text=unitReadingLiteral(view.reading);base.textHash=view.textHash;
+ const [target]=contracts.planFragmentTargets(unit,base).targets;
+ const {image,proof}=exampleProof(unit,base,target,old.join(' '));
+ const pixels=Buffer.alloc(600*150,255);
+ for(const [index,top] of [20,60,100].entries())for(let y=top;y<top+10;y++)pixels.fill(10,y*600+30,y*600+80+index*40);
+ const bytes=await sharp(pixels,{raw:{width:600,height:150,channels:1}}).png().toBuffer();
+ const focus={id:'focus:test',bytes,sha256:digest(bytes),width:600,height:150,rect:{x:0.1,y:0.25,width:0.7,height:0.2}};
+ proof.focusImage={...focus,bytes:undefined};
+ proof.value=updated.join(' ');
+ const reading=lines=>JSON.stringify({lines,uncertainties:[]});
+ const initiallyMissed=[old[0],old[1].replace('proft','profi'),old[2]];
+ const physicalRows=await renderPrintedRows(focus);
+ assert.equal(physicalRows.length,3);
+ const detail=await enlargePrintedRow(physicalRows[1],old[1]);
+ assert.equal(detail.length,1);
+ proof.printedRows={hashes:physicalRows.map(row=>row.sha256),raw:[reading(initiallyMissed),reading(updated)],
+  recheck:{counts:[1],hashes:detail.map(part=>part.sha256),raw:[reading([updated[1]]),reading([updated[1]])]}};
+ assert.ok(proofs.verifyFragmentProof(proof,scope,unit,base,target,image));
+ const result=proofs.composeFragmentReading(unit,base,[proof],scope);
+ assert.equal(result.complete,true);
+ assert.ok(result.text.includes('contractor profit'));
+ assert.deepEqual(result.views,base.views);
+ assert.ok(proofs.retainedFragmentComposition(result,unit,scope));
+ const render=async(_unit,rect)=>canonical(rect)===canonical(focus.rect)?focus:image;
+ assert.equal(await proofs.verifyFragmentImages(result,unit,scope,render),true);
+ const swapped=structuredClone(proof);
+ swapped.printedRows.hashes.reverse();
+ const wrongRows=proofs.composeFragmentReading(unit,base,[swapped],scope);
+ assert.equal(await proofs.verifyFragmentImages(wrongRows,unit,scope,render),false);
+ for(const rows of [updated.slice(1),[updated[0],updated[1].replace('20%','21%'),updated[2]]]){
+  const bad=structuredClone(proof);bad.printedRows.raw=[reading(rows),reading(rows)];bad.value=rows.join(' ');
+  assert.equal(proofs.verifyFragmentProof(bad,scope,unit,base,target,image),null);
+ }
+ const discord=structuredClone(proof);discord.printedRows.recheck.raw[1]=reading([old[1]]);
+ assert.equal(proofs.verifyFragmentProof(discord,scope,unit,base,target,image),null);
+ const newOmission=structuredClone(proof),badRow=updated[1].replace('contractor','contactor');
+ newOmission.printedRows.recheck.raw=[reading([badRow]),reading([badRow])];
+ newOmission.value=[updated[0],badRow,updated[2]].join(' ');
+ assert.equal(proofs.verifyFragmentProof(newOmission,scope,unit,base,target,image),null);
+ const absent=structuredClone(proof);delete absent.printedRows.recheck;
+ assert.equal(proofs.verifyFragmentProof(absent,scope,unit,base,target,image),null);
+});
+test('a repaired paragraph retires old text notes only where each named observation was verified',()=>{
+ const {unit,base}=fixture(),[view]=base.views;
+ const text=['Unique opening heading','Station-nine','Time: 24 June 2025','Unique separate description',
+  'For this work schedule costs applies.','Unique clause heading',
+  '7.4 The clause reads costs first. The rate is 20% in this section. The schedule applies to the works.',
+  'Unique end of section'];
+ const notes=[
+  'Во всплывающей подписи на аэрофотоснимке неразборчиво слово перед датой «24 June 2025»; обозначение «Station-nine» прочитано неуверенно.',
+  'В абзаце перед выдержкой слово после «schedule» читается как «costs»; точное написание не вполне различимо.',
+  'В мелком фрагменте пункта 7.4 неуверенно прочитаны формулировки «rate is 20%» и «schedule applies».',
+  'В первой строке пункта 7.4 не вполне различимо, напечатано «costs» или «cost».',
+ ];
+ const unrelated='На схеме неясно, с какой стороны находится граница.';
+ view.reading.text=text.join('\n');view.reading.uncertainties=[...notes,unrelated];
+ view.confirmation.text=view.reading.text.replace('Time:','[unclear]:').replace('schedule costs','schedule cost').replace('costs first','cost first');
+ view.confirmation.tables=structuredClone(view.reading.tables);
+ view.textHash=digest(unitReadingLiteral(view.reading));view.confirmationHash=digest(unitReadingLiteral(view.confirmation));
+ base.text=unitReadingLiteral(view.reading);base.textHash=view.textHash;
+ const targets=contracts.planFragmentTargets(unit,base).targets;
+ const fragments=targets.map(target=>exampleProof(unit,base,target,text[target.address.line]).proof);
+ const clause=fragments.find(proof=>proof.target.address.line===6);
+ const rows=['7.4 The clause reads costs first.','The rate is 20% in this section.','The schedule applies to the works.'];
+ clause.focusImage={id:'focus:test',sha256:digest('focus'),width:600,height:150,rect:{x:0.1,y:0.25,width:0.7,height:0.2}};
+ const raw=JSON.stringify({lines:rows,uncertainties:[]});
+ clause.printedRows={hashes:rows.map(digest),raw:[raw,raw]};
+ const result=proofs.composeFragmentReading(unit,base,fragments,scope);
+ assert.deepEqual(result.uncertainties,['Unbound source uncertainty: '+unrelated]);
+ assert.deepEqual(result.composition.resolvedSourceUncertainties,notes);
+ assert.ok(proofs.retainedFragmentComposition(result,unit,scope));
+ const withoutCaption=proofs.composeFragmentReading(unit,base,fragments.filter(p=>p.target.address.line!==2),scope);
+ assert.ok(withoutCaption.uncertainties.includes('Unbound source uncertainty: '+notes[0]));
+ const forged=structuredClone(result);
+ forged.composition.resolvedSourceUncertainties.push(unrelated);
+ assert.equal(proofs.retainedFragmentComposition(forged,unit,scope),null);
 });
 // Break caught: trusting a proof's result without binding its raw pair, original, address and scope.
 test('fragment_proof_rejects_changed_binding',()=>{

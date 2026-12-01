@@ -39,11 +39,12 @@ export type FragmentProof={
     value:FragmentValue;createdBy:{jobId:string;profileRevision:number};
     locator?:FragmentLocator;
     focusImage?:Omit<RenderedView,'bytes'>;
+    printedRows?:{hashes:string[];raw:[string,string];recheck?:{counts:number[];hashes:string[];raw:[string,string]}};
     positioned?:PositionedWitness;
     correction?:{match:PositionedDifference;image:Omit<RenderedView,'bytes'>;raw:string};
 };
 export type FragmentAttempt=Pick<FragmentProof,'scope'|'unitId'|'inputHash'|'target'|'rect'|'image'|'raw'|'createdBy'|'locator'|'focusImage'>&{reason:string};
-export type FragmentComposition={version:'visual-fragment-assembly-v1';baseEvidenceHash:string;evidenceHash:string;proofs:FragmentProof[];pending:FragmentTarget[];issues:string[];locator?:FragmentLocator;attempts?:FragmentAttempt[]};
+export type FragmentComposition={version:'visual-fragment-assembly-v1';baseEvidenceHash:string;evidenceHash:string;proofs:FragmentProof[];pending:FragmentTarget[];issues:string[];locator?:FragmentLocator;attempts?:FragmentAttempt[];resolvedSourceUncertainties?:string[]};
 export type FragmentSummary={version:'visual-fragment-assembly-v1';baseEvidenceHash:string;evidenceHash:string;scope:ReadingScope;
     accepted:Array<{targetId:string;address:FragmentAddress;rect:Rect;imageHash:string}>;pending:FragmentTarget[];issues:string[]};
 export type FragmentRenderer=((unit:ReadingUnit,rect:Rect)=>Promise<RenderedView|null>) & {

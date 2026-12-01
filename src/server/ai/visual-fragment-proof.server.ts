@@ -1,6 +1,8 @@
 import 'server-only';
 import {createHash} from 'node:crypto';
 import {record,validUuid} from './contracts';
+import {checkPrintedRows,confirmedPrintedLines,enlargePrintedRow,renderPrintedRows} from './visual-printed-rows.server';
+import {resolvedLegacyPrintedNotes,unboundSourceNotePrefix} from './legacy-printed-text-notes.server';
 import {readingUnitInputHash,retainedReadingUnit,unitReadingLiteral} from './visual-reading-cache.server';
 import {validReadingRect,validReadingHash,type ReadingScope,type ReadingUnit,type RenderedView,type VerifiedUnit} from '@/utils/visual-source-reading';
 import {normalizeReadingTypography} from '@/utils/visual-source-response';
@@ -196,8 +198,15 @@ export function verifyStoredFragmentProof(value:unknown,scope:ReadingScope,unit:
         if(!planned||canonicalFragmentJson(planned)!==canonicalFragmentJson(target))return null;
         const pair=attemptReadings(value.raw as [string,string],target);
         if(!pair||canonicalFragmentJson(pair.readings)!==canonicalFragmentJson(value.readings))return null;
-        let choice=0,correctionAccepted=false;
-        if(value.correction!==undefined){
+        const original=primaryFragmentReading(unit,base)!;
+        const targetValue=fragmentBlocks(original).find(b=>fragmentAddressKey(b.address)===fragmentAddressKey(target.address))?.value;
+        let choice=0,correctionAccepted=false,printedValue:string|null=null;
+        if(value.printedRows!==undefined){
+            if(unit.kind!=='PDF_PAGE'||target.address.kind!=='line'||!value.focusImage||value.positioned!==undefined||value.correction!==undefined
+                ||typeof targetValue!=='string'||!pair.values.every(v=>typeof v==='string'))return null;
+            printedValue=confirmedPrintedLines(value.printedRows,targetValue)?.join(' ')??null;
+            if(!printedValue)return null;
+        }else if(value.correction!==undefined){
             if(value.positioned!==undefined||!sameWitnessText(...pair.values))return null;
             const witness=(value as unknown as FragmentProof).correction!,old=uncertainCorrection(base,unit,target,pair.values[0]);
             if(!old||!witness?.match?.line||!validReadingRect(witness.match.line.rect)||!validReadingHash(witness.image?.sha256)
@@ -229,11 +238,10 @@ export function verifyStoredFragmentProof(value:unknown,scope:ReadingScope,unit:
             if(!staged)return null;
             choice=staged.choice;
         }
-        const chosen=pair.values[choice],original=primaryFragmentReading(unit,base)!;
-        const targetValue=fragmentBlocks(original).find(b=>fragmentAddressKey(b.address)===fragmentAddressKey(target.address))?.value;
+        const chosen=printedValue??pair.values[choice];
         if(chosen===undefined||targetValue===undefined||canonicalFragmentJson(chosen)!==canonicalFragmentJson(value.value)
             ||typeof chosen!==typeof targetValue||Array.isArray(chosen)&&(!Array.isArray(targetValue)||chosen.length!==targetValue.length)
-            ||!correctionAccepted&&!preservesAgreedContent(chosen,base,target,unit,value.positioned===undefined))return null;
+            ||printedValue===null&&!correctionAccepted&&!preservesAgreedContent(chosen,base,target,unit,value.positioned===undefined))return null;
         return structuredClone(value) as unknown as FragmentProof;
     }catch{return null;}
 }
@@ -258,9 +266,12 @@ export function composeFragmentReading(unit:ReadingUnit,base:VerifiedUnit,proofs
     // page completion or change the required targets in a saved reading.
     const pending=plan.targets.filter(t=>t.reason!==ESTIMATE_CONTEXT_REASON&&t.reason!==STAGED_ESTIMATE_REASON&&!seen.has(t.id));
     if(!text.trim()&&!base.visualDescription.trim())issues.push('Fragment reading has no source content');
-    const uncertainties=[...new Set([...issues,...pending.map(t=>'Fragment pending: '+t.id)])];
+    const resolved=resolvedLegacyPrintedNotes(unit,base,accepted,issues);
+    const unresolved=issues.filter(issue=>!resolved.some(note=>issue===unboundSourceNotePrefix+note));
+    const uncertainties=[...new Set([...unresolved,...pending.map(t=>'Fragment pending: '+t.id)])];
     return {...structuredClone(base),text,textHash:digest(text),tables:assembled.tables,complete:uncertainties.length===0,uncertainties,
-        composition:{version:'visual-fragment-assembly-v1',baseEvidenceHash:fragmentBaseHash(base),evidenceHash:fragmentProofsHash(accepted),proofs:accepted,pending,issues:[...new Set(issues)]}};
+        composition:{version:'visual-fragment-assembly-v1',baseEvidenceHash:fragmentBaseHash(base),evidenceHash:fragmentProofsHash(accepted),proofs:accepted,pending,issues:[...new Set(unresolved)],
+            ...(resolved.length?{resolvedSourceUncertainties:resolved}:{})}};
 }
 
 /** Rebuild the authoritative transcript from the immutable source pair and witnesses. */
@@ -271,6 +282,7 @@ export function retainedFragmentComposition(value:unknown,unit:ReadingUnit,scope
         const saved=value as unknown as VerifiedUnit,rebuilt=composeFragmentReading(unit,saved,saved.composition!.proofs,scope),composition=saved.composition!;
         if(!validBase(unit,saved)||!rebuilt.composition||composition.baseEvidenceHash!==rebuilt.composition.baseEvidenceHash
             ||composition.evidenceHash!==rebuilt.composition.evidenceHash||canonicalFragmentJson(composition.proofs)!==canonicalFragmentJson(rebuilt.composition.proofs)
+            ||canonicalFragmentJson(composition.resolvedSourceUncertainties)!==canonicalFragmentJson(rebuilt.composition.resolvedSourceUncertainties)
             ||canonicalFragmentJson(composition.pending)!==canonicalFragmentJson(rebuilt.composition.pending))return null;
         const extra=composition.issues.filter(note=>!rebuilt.composition!.issues.includes(note));
         if(extra.some(note=>typeof note!=='string'||!note.startsWith('Fragment check failed: '))||extra.length&&!composition.pending.length)return null;
@@ -288,6 +300,22 @@ export async function verifyFragmentImages(value:VerifiedUnit,unit:ReadingUnit,s
     return true;
 }
 export async function verifyPositionedImage(proof:FragmentProof,unit:ReadingUnit,render:FragmentRenderer,base?:VerifiedUnit):Promise<boolean>{
+    if(proof.printedRows&&proof.focusImage){
+        const focus=await render(unit,proof.focusImage.rect);
+        if(!focus||digest(focus.bytes)!==proof.focusImage.sha256
+            ||canonicalFragmentJson({...focus,bytes:undefined})!==canonicalFragmentJson(proof.focusImage))return false;
+        const rows=await renderPrintedRows(focus);
+        if(canonicalFragmentJson(rows.map(row=>row.sha256))!==canonicalFragmentJson(proof.printedRows.hashes))return false;
+        const details=proof.printedRows.recheck;
+        if(!details)return true;
+        const primary=base&&primaryFragmentReading(unit,base),address=proof.target.address;
+        if(!primary||address.kind!=='line')return false;
+        const checked=checkPrintedRows(proof.printedRows,primary.text.split(/\r?\n/u)[address.line]);
+        if(!checked)return false;
+        const pieces=await Promise.all(checked.recheck.map(index=>enlargePrintedRow(rows[index],checked.first[index])));
+        return canonicalFragmentJson(pieces.map(row=>row.length))===canonicalFragmentJson(details.counts)
+            &&canonicalFragmentJson(pieces.flat().map(piece=>piece.sha256))===canonicalFragmentJson(details.hashes);
+    }
     if(!await verifyFragmentFocus(proof,unit,render))return false;
     if(proof.target.reason===STAGED_ESTIMATE_REASON){
         const address=proof.target.address;
