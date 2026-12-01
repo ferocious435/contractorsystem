@@ -11,7 +11,7 @@ import {savedConversation,latestSavedConversation} from './consultant/savedConve
 import type {ConsultantBoqRow} from '@/utils/consultant-boq';
 import {readBoqComparisons,type ConversationBoqComparisons} from './consultant/boqSources';
 
-export interface Message {role: 'user' | 'assistant'; content: string; timestamp: Date;details?:string;jobId?:string;boqRows?:ConsultantBoqRow[];estimateSources?:import('@/utils/letter-draft-types').LetterSourceRef[];xlsxSources?:import('@/utils/consultant-xlsx-sources').ConsultantXlsxSource[];}
+export interface Message {role: 'user' | 'assistant'; content: string; timestamp: Date;details?:string;jobId?:string;boqRows?:ConsultantBoqRow[];estimateSources?:import('@/utils/letter-draft-types').LetterSourceRef[];xlsxSources?:import('@/utils/consultant-xlsx-sources').ConsultantXlsxSource[];priceDraft?:string;writingSources?:import('@/utils/letter-draft-types').LetterSourceRef[];}
 export default function AIConsultant({projectId}: {projectId: string}) {
     const [jobs,setJobs]=useState<JobDto[]>([]),[input,setInput]=useState(''),[conversationId,setConversationId]=useState<string|null>(null);
     const [isLoading,setIsLoading]=useState(false),[restoring,setRestoring]=useState(true),[job,setJob]=useState<JobDto|null>(null);
@@ -87,7 +87,7 @@ export default function AIConsultant({projectId}: {projectId: string}) {
         {error && <Feedback tone="danger"><span>{error}</span><Button disabled={isLoading||restoring} onClick={() => void restore()}>קריאה חוזרת של השיחה</Button><Button disabled={isLoading||restoring||readiness?.available!==true||!input.trim()} onClick={()=>void handleSend()}>ניסיון חוזר</Button></Feedback>}
         {isLoading&&<Feedback>{job?.state==='QUEUED'?'השאלה שמורה וממתינה לעוזר.':'העוזר מכין תשובה.'}<Button disabled={!job||!['QUEUED','RUNNING'].includes(job.state)} onClick={()=>void cancel()}>ביטול ההכנה</Button></Feedback>}
         <ConsultantView key={`${projectId}:${conversationId}`} projectId={projectId} comparisons={boqComparison?.context===comparisonContext?boqComparison.value:undefined} messages={messages} input={input} isLoading={isLoading} canSend={!restoring&&readiness?.available === true}
-            suggestedQuestions={['מהם הסיכונים העיקריים בפרויקט?', 'סכם את הסתירות שנמצאו', 'מה ההמלצה שלך לגבי התקציב?', 'איך לנהל חריגים בפרויקט זה?']}
+            suggestedQuestions={['הכן ניתוח מחיר עבור ', 'מהם הסיכונים העיקריים בפרויקט?', 'סכם את הסתירות שנמצאו', 'מה ההמלצה שלך לגבי התקציב?', 'איך לנהל חריגים בפרויקט זה?']}
             inputRef={inputRef} messagesEndRef={messagesEndRef} onInput={setInput} onSend={handleSend}
             onKeyDown={event => {if (event.key === 'Enter' && !event.shiftKey) {event.preventDefault(); void handleSend();}}}/>
     </>;

@@ -5,6 +5,7 @@ import {validateWritingResult,renderBusinessLetter,type WritingFacts,type Writin
 import type {LetterDraftPreview} from '@/utils/letter-draft-types';
 import {loadProjectWritingContext} from '@/utils/project-writing-context-server';
 import {executeCorrespondence,type CorrespondenceContext} from './correspondence';
+import {validProposedPrice} from '@/utils/proposed-price';
 import {BusinessAiError,record,validUuid,type AiExecutionContext,type AiJobHandler,type JsonObject,type JsonValue} from '../contracts';
 interface LetterData {projectName:string;preview:LetterDraftPreview;ownerId:string;projectId:string;}
 async function loadOwnedLetter(execution:AiExecutionContext):Promise<LetterData>{
@@ -13,8 +14,9 @@ async function loadOwnedLetter(execution:AiExecutionContext):Promise<LetterData>
     return response.data as unknown as LetterData;
 }
 export function createLetterHandler({load=loadOwnedLetter,loadContext=(execution,question)=>loadProjectWritingContext(createAdminClient(),execution.projectId,execution.ownerId,question,'',{includeVerifiedEstimates:true})}:{load?:(execution:AiExecutionContext,payload:JsonObject)=>Promise<LetterData>;loadContext?:(execution:AiExecutionContext,question:string)=>Promise<CorrespondenceContext>}={}):AiJobHandler{return {
-    validate(raw){if(!record(raw)||Object.keys(raw).some(key=>!['purpose','letterType','itemIds','recipient','subject','keyPoints','tone','currentText'].includes(key))||!['claim','notice','vo_request','response','general','official_vo'].includes(String(raw.letterType))
+    validate(raw){if(!record(raw)||Object.keys(raw).some(key=>!['purpose','letterType','itemIds','recipient','subject','keyPoints','tone','currentText','proposedAmount'].includes(key))||!['claim','notice','vo_request','response','general','official_vo'].includes(String(raw.letterType))
         ||raw.purpose!==undefined&&raw.purpose!=='correspondence'||raw.purpose==='correspondence'&&!['general','response','notice'].includes(String(raw.letterType))
+        ||raw.proposedAmount!==undefined&&(raw.purpose!=='correspondence'||raw.letterType!=='general'||!validProposedPrice(raw.proposedAmount)||typeof raw.recipient!=='string'||!raw.recipient.trim()||typeof raw.subject!=='string'||!raw.subject.trim())
         ||!Array.isArray(raw.itemIds)||(!raw.itemIds.length&&raw.purpose!=='correspondence')||(raw.purpose==='correspondence'&&raw.itemIds.length!==0)||raw.itemIds.length>100||!raw.itemIds.every(validUuid)||!['recipient','subject','keyPoints','tone'].every(key=>typeof raw[key]==='string')
         ||!['professional','formal','firm','aggressive','friendly','skeleton'].includes(String(raw.tone))||String(raw.keyPoints).length>30000||raw.currentText!==undefined&&(typeof raw.currentText!=='string'||raw.currentText.length>100000))throw new BusinessAiError('AI_INPUT_INVALID',undefined,400);return raw as JsonObject;},
     async execute(payload,execution){

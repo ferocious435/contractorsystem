@@ -4,7 +4,7 @@ import {savedConsultantXlsxSources,type ConsultantXlsxSource} from './consultant
 import {parsePrintedBoqRows} from './printed-boq-rows';
 /** Stored business replies remain intact. Only program-added evidence is folded
  * away for reading; an older reply can be reopened without another model turn. */
-export function consultantDisplay(value:unknown):{content:string;details?:string;boqRows?:import('./consultant-boq').ConsultantBoqRow[];estimateSources?:LetterSourceRef[];xlsxSources?:ConsultantXlsxSource[]}{
+export function consultantDisplay(value:unknown):{content:string;details?:string;boqRows?:import('./consultant-boq').ConsultantBoqRow[];estimateSources?:LetterSourceRef[];xlsxSources?:ConsultantXlsxSource[];priceDraft?:string;writingSources?:LetterSourceRef[]}{
     if(!record(value)||typeof value.response!=='string')return {content:''};
     if(value.displayVersion==='consultant-v2'){
         const boqRows=savedConsultantBoqRows(value);
@@ -13,7 +13,11 @@ export function consultantDisplay(value:unknown):{content:string;details?:string
             &&[source.textHash,source.fragment.sourceHash,source.fragment.proofHash,source.fragment.imageHash].every(hash=>typeof hash==='string'&&/^[a-f\d]{64}$/iu.test(hash))
             &&typeof source.fragment.unitId==='string'&&typeof source.fragment.targetId==='string') as LetterSourceRef[]:[];
         const xlsxSources=savedConsultantXlsxSources(value);
-        return {content:value.response,...(xlsxSources.length?{xlsxSources}:{}),...(typeof value.details==='string'&&value.details?{details:value.details}:{}),
+        const writingSources=Array.isArray(value.writingSources)?value.writingSources.filter(source=>
+            record(source)&&validUuid(source.documentId)&&source.basis==='DOCUMENT'&&source.status==='VERIFIED'
+            &&typeof source.quote==='string'&&typeof source.textHash==='string'&&/^[a-f\d]{64}$/iu.test(source.textHash)) as LetterSourceRef[]:[];
+        return {content:value.response,...(typeof value.priceDraft==='string'&&value.priceDraft.trim()?{priceDraft:value.priceDraft}:{}),
+            ...(writingSources.length?{writingSources}:{}),...(xlsxSources.length?{xlsxSources}:{}),...(typeof value.details==='string'&&value.details?{details:value.details}:{}),
             ...(boqRows.length?{boqRows}:{}),...(estimateSources.length?{estimateSources}:{})};
     }
     if(!Array.isArray(value.sourceIds))return {content:value.response};

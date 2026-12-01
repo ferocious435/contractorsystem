@@ -1,6 +1,6 @@
 import {anchorSourceRange, type EvidenceAnchor} from './radar-evidence-assessment';
 import {meaningfulRetrievalTerms} from './contract-context-selection';
-import {writingRetrievalQuery} from './writing-context-query';
+import {namedSectionNumbers,roadNumbers,writingRetrievalQuery} from './writing-context-query';
 
 export type WritingTopicDocument = {id: string; title: string | null; text: string; textHash: string};
 export type WritingTopicSelection = {sources: Array<{documentId: string; anchor: EvidenceAnchor}>; warnings: Array<{documentId: string; reason: string}>};
@@ -12,15 +12,8 @@ type TopicGroup = {document: WritingTopicDocument; date: DatedRange | null; unce
 const LIMIT = 2400;
 const GENERIC = meaningfulRetrievalTerms('הסבר מתועד בנושא נושא מצב איך התקדמו התקדמות הנחיות הנחיה הוכח בוצע הבדל טענת מקורות הפניות פניות בסיס סגור הושלם אפשר להמשיך הקשר זמן מפעל חברה חברת מסמך מסמכים פרט עדכון ביצוע עדיין בין לבין לראות האם ותן ליד השתנה לאורך סדר האירועים ציין קשר מקום מדויק לכל שלב אותה נקודה העניין תשובה קצרה קביעה status explain history latest current company factory document documents topic progress closed');
 
-function roadNumbers(text: string): string[] {
-    return [...text.matchAll(/(?<![\p{L}])(?:[בכמלשוה]{0,2}כ[\t ]*ב[\t ]*י[\t ]*ש(?:ים)?|roads?)\s*(?:(?:מס(?:[׳'"״]|פר)?|no\.?)\s*)?#?\s*(\d{1,4})(?!\d)/giu)]
-        .map(match => 'road:' + match[1]);
-}
 
-function namedSectionNumbers(text: string): string[] {
-    return [...text.matchAll(/(?:חתך|חתכ(?:ים|י)|sections?|chainage|stations?)\s*#?\s*(\d{3,6}(?:\s*(?:[-–—,\/]|ו\s*-?|and\b)\s*\d{3,6})*)(?!\d)/giu)]
-        .flatMap(match => (match[1].match(/\d+/gu) || []).map(number => 'section:' + number));
-}
+
 function sectionNumbers(text: string): string[] {
     // Drawings may extract a row of station labels without a caption.
     const numericRows = [...text.matchAll(/^[\t ]*\d{3,6}(?:[\t ]+\d{3,6})*[\t ]*\r?$/gmu)];

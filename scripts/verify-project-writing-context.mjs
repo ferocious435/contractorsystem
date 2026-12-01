@@ -24,6 +24,21 @@ test('consultant and ordinary letters can load a project with the migrated docum
   assert.equal(context.sources[0]?.quote,quote);
  }
 });
+test('a pricing inquiry retains requested contract clauses on adjacent pages before keyword excerpts',async()=>{
+ const clauses=[
+  '28.1\tמחיר נתיבי ישראל בהנחה של 20%.\nלניתוח מחיר נפרד רווח של לא יותר מ–\t%\t6.',
+  '28.2\tעל אף האמור בסעיף 28.1, מנהל הפרויקט רשאי לקבוע מחיר אחר לפי בקשת הקבלן.'
+ ];
+ const contract={...doc('contract-for-specified-clauses',
+  'תנאי מחיר\n'+clauses[0]+'\n-- 1 of 2 --\n'+clauses[1]+'\n28.3\tעניין נוסף.\n-- 2 of 2 --',
+  'הסכם הפרויקט.pdf'),category:'CONTRACT',
+  parsed_json:{source_reading:{version:'page-coverage-v1',complete:true,totalPages:2,readPages:[1,2],unreadablePages:[]}}};
+ const question='מה ההסכם קובע לגבי התעריף והרווח לפי סעיפים 28.1 ו-28.2?';
+ const context=await loadProjectWritingContext(clientFor([contract,...Array.from({length:25},(_,i)=>
+  doc('price-background-'+i,'תמחור מחיר תעריף ורווח לפי פקודת שינויים.'))]),project,owner,question,'',{includeTopicHistory:true});
+ assert.deepEqual(context.sources.slice(0,2).map(source=>[source.quote,source.pageLabel]),[[clauses[0],'1'],[clauses[1],'2']]);
+ assert.deepEqual(context.pricingClauseSourceIds,context.sources.slice(0,2).map(source=>source.sourceId));
+});
 test('a consultant finds English plan labels by exact section numbers along with the related letter and minutes',async()=>{
  const plan=(id,text)=>({...doc(id,text,id+'.pdf'),parsed_json:{source_reading:{version:'page-coverage-v1',complete:true,totalPages:1,readPages:[1],unreadablePages:[]}}});
  const matchingPlan='STORM DRAIN POC near sections 2541 and 2542';

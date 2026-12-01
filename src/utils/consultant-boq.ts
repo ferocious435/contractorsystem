@@ -1,6 +1,7 @@
 import { assessDocumentSourceReadiness, type DocumentSourceInput } from './document-source-readiness.ts';
 import { anchorSourceRange, normalizeEvidenceSource, type EvidenceAnchor } from './radar-evidence-assessment.ts';
 import { parsePrintedBoqRows, type PrintedBoqRow } from './printed-boq-rows.ts';
+import { namedSectionNumbers, roadNumbers } from './writing-context-query.ts';
 
 export type ConsultantBoqDocument = DocumentSourceInput & {
     id: string; project_id: string; category?: string | null; doc_type?: string | null;
@@ -55,8 +56,10 @@ const constructionObjects = [
     ['BUILDING', /מבנים|מבנה|בניין|בנין|buildings?/u],
     ['SHAFT', /פירים|פיר(?!וק)|shafts?/u],
     ['MANHOLE', /שוחות|שוחה|manholes?/u],
-    ['ROAD', /כבישים|כביש|roads?/u],
-    ['SIDEWALK', /מדרכות|מדרכה|sidewalks?/u],
+    ['GRID', /כוורת|реш[её]тк/u],
+    ['FENCE', /גדר|fenc|оград|забор/u],
+    ['ROAD', /כבישים|כביש|roads?|дорог/u],
+    ['SIDEWALK', /מדרכות|מדרכה|sidewalks?|тротуар/u],
     ['FLOOR', /רצפות|רצפה|floors?/u],
     ['COLUMN', /עמודים|עמוד|columns?/u],
 ] as const;
@@ -84,11 +87,11 @@ const workActions = [
     ['JACKING', /דחיק|tunneling|mtm/u],
     ['SUPPLY', /אספק|supply/u],
     ['REPAIR', /תיקו[ןנ]|לתקן|repair/u],
-    ['DISMANTLING', /פירוק|פרוק|הריס|dismantl|demolit/u],
-    ['INSTALLATION', /הנח(?:ה|ת)|להניח|התקנ|install|laying/u],
+    ['DISMANTLING', /פירוק|פרוק|הריס|dismantl|demolit|демонтаж/u],
+    ['INSTALLATION', /הנח(?:ה|ת)|להניח|התקנ|install|laying|установк/u],
     ['CONSTRUCTION', /הקמ|בניית|בניה|construct/u],
 ] as const;
-function matchesScope(scope: string, topic: string) {
+export function matchesScope(scope: string, topic: string) {
     const row = compact(scope), query = compact(topic);
     // The first printed description establishes the payable object. A later note about
     // pipes, for example, cannot turn a building or a shaft into a pipe-supply row.
@@ -107,6 +110,22 @@ function matchesScope(scope: string, topic: string) {
     const sizes = dimensions(topic);
     return !sizes.length || dimensions(scope).some(size => sizes.includes(size));
 }
+const locationKeys = (text: string) => [...streets(text).map(name => 'street:' + name),
+    ...roadNumbers(text), ...namedSectionNumbers(text)];
+
+export function matchesRequestedLocation(location: string, question: string): boolean {
+    const available = locationKeys(location);
+    return locationKeys(question).every(key => available.includes(key));
+}
+
+export function matchesPriceAnalysisBoqRow(row: ConsultantBoqRow, question: string): boolean {
+    const requestedCodes = codes(question);
+    const requestedObject = constructionObject(question);
+    if (requestedCodes.length && (requestedCodes.length !== 1 || requestedCodes[0] !== row.itemCode)) return false;
+    if ((requestedObject || !requestedCodes.length) && !matchesScope(row.scope, question)) return false;
+    return matchesRequestedLocation(row.scope, question);
+}
+
 function lineEvidence(document: ConsultantBoqDocument, predicate: (line: string) => boolean) {
     for (const line of String(document.extracted_text || '').matchAll(/[^\r\n]+/gu)) {
         if (predicate(line[0])) return anchorSourceRange(document, line.index, line.index + line[0].length);
@@ -175,6 +194,7 @@ export function selectConsultantBoqRows(documents: ConsultantBoqDocument[], ques
     const questionHasObject = !!constructionObject(question);
     const requestedCodes = codes(question).length ? codes(question) : questionHasObject ? [] : codes(topic);
     const requestedStreets = streets(question).length ? streets(question) : streets(topic);
+    const requestedLocations = locationKeys(question);
     const scopeTopics = questionHasObject ? [question] : grounded.map(source=>question+'\n'+source.evidence.quote);
     const result: ConsultantBoqRow[] = [], originals = new Map<string, ConsultantBoqRow[]>();
     for (const document of active) {
@@ -194,7 +214,9 @@ export function selectConsultantBoqRows(documents: ConsultantBoqDocument[], ques
             const rowStreets = streets(row.quote);
             if (requestedStreets.length && rowStreets.length && !rowStreets.some(street => requestedStreets.includes(street))) continue;
             const evidence = anchorSourceRange(document, row.start, row.end);
-            const verified = requestedStreets.length > 0 && rowStreets.some(street => requestedStreets.includes(street));
+            const verified = requestedLocations.length
+                ? matchesRequestedLocation(row.scope, question)
+                : requestedStreets.length > 0 && rowStreets.some(street => requestedStreets.includes(street));
             selected.push({ ...evidence, itemCode: row.itemCode, scope: row.scope, quantity: row.quantity,
                 unit: row.unit, unitPrice: row.unitPrice, total: row.total, vatBasis: row.vatBasis,
                 ambiguousItemCode: row.ambiguousItemCode, documentId: document.id,

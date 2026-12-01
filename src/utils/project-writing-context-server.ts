@@ -4,7 +4,7 @@ import {selectContractContext,contractRetrievalWeights,meaningfulRetrievalTerms}
 import {getPreferredProjectAmount,isTrustedBaseContractRow,type LedgerLikeRow} from './project-financials';
 import {summarizeIndividualPricing,type IndividualPricingSummary} from './individual-pricing';
 import type {LetterSourceRef} from './letter-draft-types';
-import {asksForPricingAuthority,asksForXlsxAmounts,writingRetrievalQuery} from './writing-context-query';
+import {asksForPricingAuthority,asksForXlsxAmounts,requestedPricingClauses,writingRetrievalQuery} from './writing-context-query';
 import {getCurrentDocumentReading,getPdfReadingReviewPages} from './document-reading-history';
 import {validReadingHash,type ReadingLocation} from './visual-source-reading';
 import {selectWritingTopicContext, type WritingTopicSelection} from './writing-topic-context';
@@ -32,6 +32,7 @@ export interface ProjectWritingContext {
     omittedCount: number;
     boqRows?:ConsultantBoqRow[];
     estimates?:SourcedEstimate[];
+    pricingClauseSourceIds?:string[];
     xlsxAmounts?:ReturnType<typeof selectConsultantXlsxAmounts>;
     xlsxSources?:ConsultantXlsxSource[];
     visualContext?:Array<{documentId:string;title:string|null;textHash:string;description:string;location:ReadingLocation}>;
@@ -75,6 +76,32 @@ export async function savedProjectDocuments(client: SupabaseClient, projectId: s
     if (new Set(result.map(row => row.id)).size !== result.length) throw new ProjectWritingError('LOCAL_CONTEXT_INCOMPLETE', 503, 'קריאת המסמכים כוללת כפילויות.');
     return result;
 }
+function pricingClauseAnchors(document: WritingDocument, text: string, numbers: readonly string[]) {
+    const headings = [...text.matchAll(/^[ \t]*(\d{1,3}(?:\.\d{1,3}){1,3})\.?[ \t]+/gmu)];
+    const pageBreaks = [...text.matchAll(/--\s*\d+\s+of\s+\d+\s*--/gu)];
+    const ranges = headings.flatMap((heading, index) => {
+        const clause = heading[1];
+        if (!numbers.includes(clause)) return [];
+        const end = headings.slice(index + 1).find(next => !next[1].startsWith(clause + '.'))?.index ?? text.length;
+        const limit = Math.min(end, heading.index + 4800);
+        let start = heading.index;
+        const parts = [];
+        for (const boundary of pageBreaks.filter(marker => marker.index >= start && marker.index < limit)) {
+            parts.push({start, end: boundary.index});
+            start = boundary.index + boundary[0].length;
+        }
+        parts.push({start, end: limit});
+        return parts;
+    });
+    return ranges.flatMap(({start, end}) => {
+        const slice = text.slice(start, end);
+        const quote = slice.trim();
+        if (!quote) return [];
+        const offset = start + slice.indexOf(quote);
+        return [{document, anchor: anchorSourceRange({...document, extracted_text: text}, offset, offset + quote.length)}];
+    });
+}
+
 async function savedLedgerRows(client: SupabaseClient, projectId: string): Promise<Record<string, unknown>[]> {
     const result: Record<string, unknown>[] = []; let expected: number | null = null;
     for (let start = 0; ; start += 1000) {
@@ -138,7 +165,11 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
         text: current.get(document.id)!.text, textHash: current.get(document.id)!.textHash})) : [];
     const topic = options.includeTopicHistory ? selectWritingTopicContext(topicDocuments, question) : null;
     const previousTopic = options.includeTopicHistory && previousQuestion.trim() ? selectWritingTopicContext(topicDocuments, previousQuestion) : null;
-    const pricingTopic=options.includeTopicHistory&&asksForPricingAuthority(question)
+    const asksForPricing=options.includeTopicHistory&&asksForPricingAuthority(question);
+    const requestedClauses=asksForPricing?requestedPricingClauses(question):[];
+    const clauseCandidates=requestedClauses.length ? readable.flatMap(document => document.category === 'CONTRACT'
+        ? pricingClauseAnchors(document, current.get(document.id)!.text, requestedClauses) : []) : [];
+    const pricingTopic=asksForPricing
         ? selectWritingTopicContext(topicDocuments,'מחירון תעריף תמורה מחירי יחידות פקודת שינויים'):null;
     for (const warning of [...topic?.warnings || [], ...previousTopic?.warnings || [], ...pricingTopic?.warnings || []]) {
         const document = documents.find(document => document.id === warning.documentId);
@@ -174,17 +205,20 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
     const boqCandidates = boqRows.flatMap(row=>[row,...[row.revision.dateEvidence,row.revision.designationEvidence,
         row.revision.printedDateEvidence,row.revision.identifier?.evidence].filter(anchor=>!!anchor)]
         .map(anchor=>({document:documents.find(document=>document.id===row.documentId)!,anchor})));
-    const candidates = topic ? [...topicCandidates.slice(0,8), ...boqCandidates, ...topicCandidates.slice(8), ...generalCandidates.filter(candidate => candidate.priority === 0),
-        ...previousTopicCandidates, ...generalCandidates.filter(candidate => candidate.priority > 0)] : [...boqCandidates,...generalCandidates];
-    const sources: ProjectWritingContext['sources'] = []; const seen = new Set<string>(); let characters = 0;
+    const candidates = topic ? [...clauseCandidates, ...topicCandidates.slice(0,8), ...boqCandidates, ...topicCandidates.slice(8), ...generalCandidates.filter(candidate => candidate.priority === 0),
+        ...previousTopicCandidates, ...generalCandidates.filter(candidate => candidate.priority > 0)] : [...clauseCandidates,...boqCandidates,...generalCandidates];
+    const sources: ProjectWritingContext['sources'] = []; const pricingClauseSourceIds: string[] = [];
+    const seen = new Set<string>(); let characters = 0;
     for(const source of estimates.flatMap(estimate=>estimate.sources)){
         sources.push({...source,sourceId:'S'+(sources.length+1)});
         characters+=source.quote?.length??0;
     }
     for (const {document, anchor} of candidates) {
         const key = JSON.stringify([document.id, anchor.start, anchor.end]);
+        const requestedClause = clauseCandidates.some(candidate=>candidate.anchor===anchor);
         if (seen.has(key)) continue;
         if (sources.length >= 32 || characters + anchor.quote.length > 32000) {
+            if(requestedClause)unverified.push({documentId:document.id,title:document.title||null,reason:'לא כל נוסחי הסעיפים המבוקשים נכללו בהקשר.'});
             if(boqCandidates.some(candidate=>candidate.anchor===anchor))unverified.push({documentId:document.id,title:document.title||null,reason:'לא כל אסמכתאות כתב הכמויות נכללו בתקציב ההקשר.'});
             if (allTopicCandidates.some(source => source.document.id === document.id && source.anchor.start === anchor.start && source.anchor.end === anchor.end)
                 && !unverified.some(source => source.documentId === document.id && source.reason.includes('לא כל הקטעים הקשורים'))) {
@@ -192,10 +226,12 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
             }
             continue;
         }
-        if (topic && allTopicCandidates.length && !allTopicCandidates.some(source => source.anchor === anchor)
+        if (!requestedClause && topic && allTopicCandidates.length && !allTopicCandidates.some(source => source.anchor === anchor)
             && sources.some(source => source.documentId === document.id && source.quote && anchor.quote.includes(source.quote))) continue;
         if (!anchor.quote.trim() || current.get(document.id)!.text.slice(anchor.start, anchor.end) !== anchor.quote) continue;
-        sources.push({sourceId: 'S' + (sources.length + 1), documentId: document.id, title: document.title || null,
+        const sourceId = 'S' + (sources.length + 1);
+        if(requestedClause)pricingClauseSourceIds.push(sourceId);
+        sources.push({sourceId, documentId: document.id, title: document.title || null,
             pageLabel: anchor.page === null ? null : String(anchor.page), quote: anchor.quote,
             basis: 'DOCUMENT', status: 'VERIFIED', manualNote: null,textHash:current.get(document.id)!.textHash}); characters += anchor.quote.length; seen.add(key);
     }
@@ -226,6 +262,7 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
     return {project: {id: projectId, name: typeof project.name === 'string' ? project.name : ''}, sources, unverified,
         ...(sharedEmbeddedImages.length?{sharedEmbeddedImages}:{}),
         ...(estimates.length?{estimates}:{}),
+        ...(pricingClauseSourceIds.length?{pricingClauseSourceIds}:{}),
         ...(xlsxAmounts?.observations.length?{xlsxAmounts, xlsxSources}:{}),
         money: {scope: 'PROJECT', baseNet, variations},visualContext,
         ...(options.includeTopicHistory?{boqRows:boqRows.filter(row=>sources.some(source=>source.documentId===row.documentId&&source.quote?.includes(row.quote)))}:{}),
