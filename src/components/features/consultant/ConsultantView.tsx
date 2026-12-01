@@ -49,7 +49,7 @@ export function ConsultantView({projectId,comparisons,messages,input,isLoading,c
                         </section>)}
                     </details>}
                     {message.details&&<details className="ti-source-text"><summary>מקורות ומגבלות הקריאה</summary><pre style={{whiteSpace:'pre-wrap'}} dir="auto">{message.details}</pre>
-                        {projectId&&[...(message.estimateSources??[]),...(message.writingSources??[])].map((source,index)=><section key={index}><p className="ti-meta">{source.title} · עמוד {source.pageLabel}</p><pre style={{whiteSpace:'pre-wrap'}}>{source.quote}</pre><EvidenceSourceLinks projectId={projectId} source={source}/></section>)}
+                        {projectId&&[...(message.estimateSources??[]),...(message.writingSources??[])].map((source,index)=><section key={index}><p className="ti-meta">{source.title}{source.pageLabel&&<> · עמוד {source.pageLabel}</>}</p><pre style={{whiteSpace:'pre-wrap'}}>{source.quote}</pre><EvidenceSourceLinks projectId={projectId} source={source}/></section>)}
                     </details>}
                 </article>)}
                 {isLoading&&<Feedback aria-live="polite"><span className="ti-spinner" aria-hidden="true"/>ממתין לתשובת העוזר…</Feedback>}

@@ -85,12 +85,12 @@ export function createConsultantHandler({load=(execution,question,previousQuesti
             ...(gaps.length?['מה לא אומת:\n'+gaps.join('\n')]:[]),
             ...(reviewPages.length?['עמודי מקור שמורים לבדיקה חוזרת:\n'+reviewPages.join('\n')]:[]),
             ...(identicalImages.length?['תמונות זהות המשובצות במסמכים. תוקף הגרסה דורש אסמכתה נפרדת.\n'+identicalImages.join('\n\n')]:[]),
-            'נתונים כספיים שמורים — כלל הפרויקט:\n'+`חוזה בסיס לפני מע״מ: ${amount(context.money.baseNet)}\nתמחורי חריגים מלאים כולל מע״מ: ${amount(variations.totalInclVat)}\nמלאים: ${variations.readyCount} · חסרים: ${variations.incompleteCount} · חלופות: ${variations.alternativeCount}\nאין בכך אישור לתשלום.`].join('\n\n');
+            ...(!context.focusedMsg?['נתונים כספיים שמורים — כלל הפרויקט:\n'+`חוזה בסיס לפני מע״מ: ${amount(context.money.baseNet)}\nתמחורי חריגים מלאים כולל מע״מ: ${amount(variations.totalInclVat)}\nמלאים: ${variations.readyCount} · חסרים: ${variations.incompleteCount} · חלופות: ${variations.alternativeCount}\nאין בכך אישור לתשלום.`]:[])].join('\n\n');
         const response=[parsed.body,...(quotedRates.length?['השיעורים בנוסח השמור:\n'+quotedRates.join('\n')]:[]),...(estimate?[renderVerifiedEstimate(estimate)]:[]),...(parsed.unknowns?.length?['מה נדרש לברר:\n'+parsed.unknowns.join('\n')]:[]),
             ...(parsed.hasUnverifiedFacts?['חלק מן הפרטים לא אומת מול המקורות. הפרטים האלה אינם נכללים בתשובה.']:[]),
             ...(gaps.length?['ההקשר מוגבל לחומר שנקרא ונבחר. פירוט המקורות והמגבלות זמין בנפרד.']:[]),
             ...(parsed.nextActions?.length?['צעדים מוצעים:\n'+parsed.nextActions.join('\n')]:[])].join('\n\n');
-        return {result:{success:true,question,response,details,displayVersion:'consultant-v2',sourceIds:answerSourceIds,answeredAt:new Date().toISOString(),...(context.boqRows?.length&&!asksForAuthority?{boqRows:context.boqRows}:{}),...(estimate?{estimate}:{}),...(asksForAuthority?{writingSources:relevantSources.filter(source=>answerSourceIds.includes(source.sourceId))}:{})} as unknown as JsonObject,effects:[]};
+        return {result:{success:true,question,response,details,displayVersion:'consultant-v2',sourceIds:answerSourceIds,answeredAt:new Date().toISOString(),...(context.boqRows?.length&&!asksForAuthority?{boqRows:context.boqRows}:{}),...(estimate?{estimate}:{}),...(asksForAuthority||context.focusedMsg?{writingSources:relevantSources.filter(source=>answerSourceIds.includes(source.sourceId))}:{})} as unknown as JsonObject,effects:[]};
     }
 };}
 export const consultantHandler=createConsultantHandler();

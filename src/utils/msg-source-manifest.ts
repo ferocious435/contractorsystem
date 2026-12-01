@@ -6,6 +6,7 @@ import type {SourceManifest} from './visual-source-reading';
 import {readMsgHtml} from './msg-html';
 import {msgInventoryPart} from './msg-reading-proof';
 const hash=(value:string|Uint8Array)=>createHash('sha256').update(value).digest('hex');
+export const CAD_MODEL_ATTRIBUTE_HEADING='CAD Model block attributes (drawing units, sheet coverage partial)';
 export type MsgManifestDeps={renderCadSheets?:(file:Buffer,siblings:readonly ArchivePart[])=>Promise<CadResult>;extract:(file:Buffer)=>Promise<MsgExtraction>;buildPart:(file:Buffer,title:string)=>Promise<SourceManifest>};
 function supported(bytes:Buffer,name:string,mime:string|null){
     if(bytes.subarray(0,1024).toString('latin1').includes('%PDF-'))return true;
@@ -53,7 +54,7 @@ export async function buildMsgSourceManifest(file:Buffer,title:string,deps:MsgMa
             if(deps.renderCadSheets){try{const cad=await deps.renderCadSheets(bytes,parts.filter(p=>p.parentId===part.parentId).map(p=>({parentAddress:parts.find(parent=>parent.id===p.parentId)?.payloadHash??sourceHash,ordinal:Number(p.containerPath.at(-1)?.match(/^zip:(\d+):/)?.[1]??0),name:p.name,size:p.byteLength??0,bytes:extracted.payloads.get(p.id)??null,sha256:p.payloadHash,issues:[...p.issues]})));if(cad.sourceHash!==part.payloadHash)throw Error('CAD_SOURCE_CHANGED');part.issues.push(...cad.issues);part.issues.push('CAD_RENDER_PARTIAL');
                 if(cad.modelAttributes?.length){
                     const text=cad.modelAttributes.map(attribute=>JSON.stringify(attribute)).join('\n');
-                    assembly.push({kind:'native',text:'\nCAD Model block attributes (drawing units, sheet coverage partial)\n'+text+'\n',msgPartId:part.id});
+                    assembly.push({kind:'native',text:'\n'+CAD_MODEL_ATTRIBUTE_HEADING+'\n'+text+'\n',msgPartId:part.id});
                 }
                 part.cadSheets=[];
                 for(const [sheetIndex,sheet] of cad.sheets.entries()){

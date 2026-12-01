@@ -4,9 +4,9 @@ import {selectContractContext,contractRetrievalWeights,meaningfulRetrievalTerms}
 import {getPreferredProjectAmount,isTrustedBaseContractRow,type LedgerLikeRow} from './project-financials';
 import {summarizeIndividualPricing,type IndividualPricingSummary} from './individual-pricing';
 import type {LetterSourceRef} from './letter-draft-types';
-import {asksForPricingAuthority,asksForXlsxAmounts,requestedPricingClauses,writingRetrievalQuery} from './writing-context-query';
+import {asksForPriceAnalysisDraft,asksForPricingAuthority,asksForXlsxAmounts,requestedPricingClauses,writingRetrievalQuery} from './writing-context-query';
 import {getCurrentDocumentReading,getPdfReadingReviewPages} from './document-reading-history';
-import {validReadingHash,type ReadingLocation} from './visual-source-reading';
+import {validReadingHash,type OwnedSourceDocument,type ReadingLocation} from './visual-source-reading';
 import {selectWritingTopicContext, type WritingTopicSelection} from './writing-topic-context';
 import {anchorSourceRange} from './radar-evidence-assessment';
 import {downloadDocumentBuffer} from './document-storage';
@@ -17,6 +17,7 @@ import type {ConsultantXlsxSource} from './consultant-xlsx-sources';
 import {selectConsultantBoqRows,type ConsultantBoqDocument,type ConsultantBoqRow} from './consultant-boq';
 import {loadVerifiedEstimates,type SourcedEstimate} from '@/server/documents/verified-estimate-source.server';
 import {record} from '@/server/ai/contracts';
+import {loadNamedPartialMsgSource} from './consultant-msg-source.server';
 export class ProjectWritingError extends Error {constructor(readonly code:string,readonly status:number,message:string){super(message);}}
 export async function ownedWritingProject(client: SupabaseClient, projectId: string, userId: string) {
     const {data, error} = await client.from('projects').select('*').eq('id', projectId).eq('contractor_id', userId).maybeSingle();
@@ -30,6 +31,7 @@ export interface ProjectWritingContext {
     unverified: Array<{documentId: string; title?: string | null; reason: string; reviewPages?:number[]}>;
     money: {scope: 'PROJECT'; baseNet: number | null; variations: IndividualPricingSummary};
     omittedCount: number;
+    focusedMsg?:boolean;
     boqRows?:ConsultantBoqRow[];
     estimates?:SourcedEstimate[];
     pricingClauseSourceIds?:string[];
@@ -125,6 +127,11 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
         savedProjectDocuments(client, projectId),
         savedLedgerRows(client, projectId),
     ]);
+    if(options.includeTopicHistory&&!asksForPricingAuthority(question)&&!asksForPriceAnalysisDraft(question)&&!asksForXlsxAmounts(question)){
+        const focus=await loadNamedPartialMsgSource(client,documents as OwnedSourceDocument[],{ownerId:userId,projectId},question);
+        if(focus)return {project:{id:projectId,name:typeof project.name==='string'?project.name:''},sources:focus.sources,
+            unverified:focus.gaps,focusedMsg:true,omittedCount:0,money:{scope:'PROJECT',baseNet:null,variations:summarizeIndividualPricing([])}};
+    }
     const unverified: ProjectWritingContext['unverified'] = [];
     const current=new Map(documents.map(document=>[document.id,getCurrentDocumentReading(document)]));
     const estimates=options.includeVerifiedEstimates?await loadVerifiedEstimates(client,documents,{ownerId:userId,projectId},question):[];
