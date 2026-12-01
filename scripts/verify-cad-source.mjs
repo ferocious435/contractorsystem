@@ -28,3 +28,20 @@ test('generated_model_preview_never_replaces_sheet_completeness_or_issues',async
  assert.equal(next.status,'REQUIRES_REVIEW');assert.equal(next.sheets.find(s=>s.name==='Layout1').image,null);
  assert.ok(next.sheets.find(s=>s.name==='Model').issues.includes('CAD_TEXT_STYLE_UNCONFIRMED'));assert.ok(next.issues.includes('CAD_TEXT_STYLE_UNCONFIRMED'));
 });
+test('local model attributes preserve point labels, decimals and their insertion coordinates',async()=>{
+ const {buildCadResult}=await m(),base={handle:'2AC',layer:'Survey',block:'Point',position:[120.625,315.75,14.271]};
+ const attributes=[
+  {...base,tag:'NAME',value:'6'},
+  {...base,tag:'ELEV',value:'14.271'},
+  {...base,tag:'CODE',value:'DITCH'},
+  {...base,handle:'2AD',position:[117.2,309.1,13.616],tag:'NAME',value:'P-1'},
+  {...base,handle:'2AE',position:[120.5,310.4,13.992],tag:'NAME',value:'5'},
+ ];
+ const invalid=[{...base,handle:'missing address',tag:'NAME',value:'unaddressed'},
+  {...base,position:[0,1],tag:'BAD',value:'incomplete location'},
+  {...base,tag:'BAD',value:'overlong '.repeat(512)}];
+ const result=await buildCadResult(hash('native points'),inv({attributes:[...attributes,...invalid]}));
+ assert.deepEqual(result.modelAttributes,attributes);
+ assert.equal(result.status,'REQUIRES_REVIEW');
+ assert.ok(result.issues.includes('CAD_NATIVE_ATTRIBUTE_UNCONFIRMED'));
+});

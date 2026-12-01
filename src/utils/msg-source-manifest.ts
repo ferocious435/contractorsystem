@@ -51,6 +51,10 @@ export async function buildMsgSourceManifest(file:Buffer,title:string,deps:MsgMa
         }
         if(/\.dwg$/i.test(part.name)){
             if(deps.renderCadSheets){try{const cad=await deps.renderCadSheets(bytes,parts.filter(p=>p.parentId===part.parentId).map(p=>({parentAddress:parts.find(parent=>parent.id===p.parentId)?.payloadHash??sourceHash,ordinal:Number(p.containerPath.at(-1)?.match(/^zip:(\d+):/)?.[1]??0),name:p.name,size:p.byteLength??0,bytes:extracted.payloads.get(p.id)??null,sha256:p.payloadHash,issues:[...p.issues]})));if(cad.sourceHash!==part.payloadHash)throw Error('CAD_SOURCE_CHANGED');part.issues.push(...cad.issues);part.issues.push('CAD_RENDER_PARTIAL');
+                if(cad.modelAttributes?.length){
+                    const text=cad.modelAttributes.map(attribute=>JSON.stringify(attribute)).join('\n');
+                    assembly.push({kind:'native',text:'\nCAD Model block attributes (drawing units, sheet coverage partial)\n'+text+'\n',msgPartId:part.id});
+                }
                 part.cadSheets=[];
                 for(const [sheetIndex,sheet] of cad.sheets.entries()){
                     if(sheet.sourceHash!==part.payloadHash){part.issues.push('CAD_SHEET_SOURCE_CHANGED:'+sheet.id);continue;}

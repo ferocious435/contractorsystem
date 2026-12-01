@@ -3,7 +3,18 @@ import {msgFixture,nativeMsgFixture,uncompressedRtf} from './fixtures/msg-fixtur
 import {queueFixture,projectId,savedProfile} from './codex-runtime/queue-fixtures.mjs';import {ownerId} from './codex-runtime/fixtures.mjs';
 import {pricingRows,pricingReadClient,pricingIds,applyPricingEffects} from './codex-runtime/pricing-fixtures.mjs';
 let nativeCalls=0;globalThis.__msgNativeForJobTest=async()=>{nativeCalls++;return nativeMsgFixture();};
-registerHooks({resolve(specifier,context,next){const result=next(specifier,context);if(result.url.endsWith('/src/server/documents/msg-native.server.ts'))return {url:'data:text/javascript,export const extractMsgNative=(...args)=>globalThis.__msgNativeForJobTest(...args)',shortCircuit:true};return result;}});
+let rtfCalls=0,rtfText=null;
+globalThis.__msgRtfForJobTest=async()=>{
+ rtfCalls++;
+ if(rtfText===null)throw Error('MSG_RTF_READING_UNCONFIRMED');
+ return rtfText;
+};
+registerHooks({resolve(specifier,context,next){
+ const result=next(specifier,context);
+ if(result.url.endsWith('/src/server/documents/msg-native.server.ts'))return {url:'data:text/javascript,export const extractMsgNative=(...args)=>globalThis.__msgNativeForJobTest(...args)',shortCircuit:true};
+ if(result.url.endsWith('/src/server/documents/msg-rtf-reading.server.ts'))return {url:'data:text/javascript,export const readMsgRtf=(...args)=>globalThis.__msgRtfForJobTest(...args)',shortCircuit:true};
+ return result;
+}});
 const {createAiWorker}=await import('../src/server/ai/worker.server.ts'),{createDocumentHandler}=await import('../src/server/ai/handlers/document.ts');
 const {createReadingPatch,resolveReadingVersion,getCurrentDocumentReading}=await import('../src/utils/document-reading-history.ts');
 const {buildVisualSourceManifest}=await import('../src/utils/visual-source-manifest.ts');
@@ -36,10 +47,31 @@ test('a_legacy_text_proof_cannot_bypass_the_msg_reader',async()=>{
 });
 
 test('legacy_full_msg_with_unsynchronized_rtf_is_not_reused',async()=>{
+ const before=rtfCalls;
  const result=await run({body:'Old instruction',rtf:uncompressedRtf('{\\rtf1 New instruction}'),rtfInSync:false,repeat:true,tamper:document=>{
   const reading=document.parsed_json.source_reading;reading.complete=true;reading.nativeComplete=true;reading.issues=[];reading.msg.issues=[];for(const part of reading.msg.parts){part.issues=[];part.status='READ';part.nativeComplete=true;}
  }});
+ assert.ok(rtfCalls>before);
  assert.equal(result.job.state,'SUCCEEDED');assert.equal(result.prepared.result.cached,false);assert.equal(result.doc.parsed_json.source_reading.complete,false);assert.equal(result.modelTurns,0);assert.ok(result.doc.extracted_text.includes('Old instruction'));
+});
+
+test('independently_read_rtf_and_plain_body_stay_separate_on_reopen',async()=>{
+ rtfText='New instruction';
+ try{
+  const result=await run({body:'Old instruction',rtf:uncompressedRtf('{\\rtf1 New instruction}'),rtfInSync:false,repeat:true});
+  assert.equal(result.job.state,'SUCCEEDED');
+  assert.equal(result.prepared.result.cached,true);
+  assert.equal(result.modelTurns,0);
+  assert.equal(result.doc.parsed_json.source_reading.complete,true);
+  const {parts,rootPartId}=result.doc.parsed_json.source_reading.msg;
+  const parent=parts.find(value=>value.id===rootPartId);
+  const rich=parts.find(value=>value.representation==='RTF'&&value.parentId===rootPartId);
+  const rangeText=part=>part.textRanges.map(({start,end})=>result.doc.extracted_text.slice(start,end));
+  assert.equal(parent.status,'READ');
+  assert.equal(rich.status,'READ');
+  assert.ok(rangeText(parent).some(text=>text.endsWith('Old instruction')&&!text.includes('New instruction')));
+  assert.deepEqual(rangeText(rich),['New instruction']);
+ }finally{rtfText=null;}
 });
 test('read_source_only_records_its_owned_document_and_preserves_manual_business_fields',async()=>{
  const result=await run({validated:true});assert.equal(result.job.state,'SUCCEEDED');assert.equal(result.doc.ai_status,'VALIDATED');assert.equal(result.doc.parsed_json.owner_note,'keep');assert.equal(result.doc.parsed_json.summary,'Manual summary');assert.deepEqual(result.doc.parsed_json.financial_data,{total_amount:123});assert.equal(result.modelTurns,0);

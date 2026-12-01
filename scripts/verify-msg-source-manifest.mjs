@@ -141,6 +141,24 @@ test('archive_limits_bound_entries_bytes_and_nested_depth',async()=>{
  assert.ok(reading.text.includes('Retained original instruction'));assert.equal(manifest.units.length,1);assert.ok(manifest.msg.parts.find(p=>p.name==='second.dwg').issues.includes('CAD_READING_FAILED'));assert.equal(reading.verification.msg.parts[0].status,'REQUIRES_REVIEW');assert.ok(manifest.assembly.some(b=>b.kind==='unit'&&b.unitId===manifest.units[0].id));
  });
 
+ test('native CAD attributes stay addressable even when a drawing preview is unavailable',async()=>{
+ const bytes=Buffer.from('AC1027 native point');
+ const file=msgFixture({body:'Original instruction',attachments:[{name:'survey.dwg',data:bytes}]});
+ const {buildMsgSourceManifest}=await manifestModule();
+ const original={handle:'2AC',layer:'Survey',block:'Point',position:[120.625,315.75,14.271],tag:'ELEV',value:'14.271'};
+ const build=(sourceHash)=>buildMsgSourceManifest(file,'source.msg',{extract,buildPart:part,
+  renderCadSheets:async()=>({sourceHash,modelAttributes:[original],status:'REQUIRES_REVIEW',issues:['CAD_RENDER_PARTIAL'],sheets:[]})});
+ const {reading,document}=completed(await build(digest(bytes)));
+ const drawing=reading.verification.msg.parts.find(p=>p.name==='survey.dwg');
+ assert.equal(drawing.payloadHash,digest(bytes));
+ assert.equal(drawing.status,'REQUIRES_REVIEW');
+ assert.equal(assessVisualReading(reading.verification,document).complete,false);
+ const text=drawing.textRanges.map(({start,end})=>reading.text.slice(start,end)).join('\n');
+ assert.ok(text.includes(JSON.stringify(original)));
+ assert.ok(!reading.verification.msg.parts[0].textRanges.some(({start,end})=>reading.text.slice(start,end).includes('14.271')));
+ assert.ok(!completed(await build('9'.repeat(64))).reading.text.includes('14.271'));
+ });
+
  test('saved_addressable_rtf_repeat_is_cached_without_model_or_writes',async t=>{
  if(!process.env.LOCAL_OCR_MCP_PATH){t.skip('Requires the pinned installed native reader');return;}
  const {stageDocumentReading}=await import('../src/server/ai/handlers/document-reading.ts'),file=msgFixture({body:'Old instruction',rtf:uncompressedRtf('{\\rtf1 New instruction}'),rtfInSync:false}),manifest=await buildVisualSourceManifest(file,'source.msg'),{reading,document}=completed(manifest);assert.equal(assessVisualReading(reading.verification,document).complete,true);assert.ok(reading.verification.msg.parts.some(p=>p.representation==='RTF'));

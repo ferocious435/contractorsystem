@@ -11,12 +11,35 @@ import {renderCadModelPreview} from './cad-model-preview.server';
 const run=promisify(execFile), digest=(b:Uint8Array|string)=>createHash('sha256').update(b).digest('hex');
 export type ArchivePart={parentAddress:string;ordinal:number;name:string;size:number;sha256:string|null;bytes:Buffer|null;issues:string[]};
 type CadLine={block:string;handle:string;layer:string;kind:string;start:number[];end:number[]};
-type Inventory={status:string;layouts:string[];layoutBlocks:Array<{name:string;count:number;handle:string}>;types:Record<string,number>;xrefs:Array<{name:string;path:string;overlay:boolean}>;geometry:CadLine[];fileRequestsDenied:string[];entityCount:number;error?:string};
+type CadAttribute={handle:string;layer:string;block:string;position:[number,number,number];tag:string;value:string};
+type Inventory={status:string;layouts:string[];layoutBlocks:Array<{name:string;count:number;handle:string}>;types:Record<string,number>;xrefs:Array<{name:string;path:string;overlay:boolean}>;geometry:CadLine[];attributes?:unknown;attributesTruncated?:boolean;fileRequestsDenied:string[];entityCount:number;error?:string};
 export type CadSheet={id:string;name:string;sourceHash:string;image:Buffer|null;issues:string[]};
-export type CadResult={sourceHash:string;status:'REQUIRES_REVIEW';sheets:CadSheet[];issues:string[]};
+export type CadResult={sourceHash:string;status:'REQUIRES_REVIEW';sheets:CadSheet[];issues:string[];modelAttributes?:CadAttribute[]};
 const safe=(s:string)=>s.replace(/[\r\n\0]/g,' ').slice(0,512);
+const MAX_MODEL_ATTRIBUTES=5000;
+const attributeString=(value:unknown,max:number):value is string=>typeof value==='string'&&value.length<=max&&Boolean(value.trim())&&!/[\x00-\x1f\x7f]/u.test(value);
+
+function readModelAttributes(inventory:Inventory,issues:string[]):CadAttribute[] {
+ const values=inventory.attributes;
+ if(inventory.attributesTruncated||Array.isArray(values)&&values.length>MAX_MODEL_ATTRIBUTES)issues.push('CAD_NATIVE_ATTRIBUTE_LIMIT');
+ if(values===undefined)return [];
+ if(!Array.isArray(values)){issues.push('CAD_NATIVE_ATTRIBUTE_UNCONFIRMED');return [];}
+ const attributes:CadAttribute[]=[];
+ for(const value of values.slice(0,MAX_MODEL_ATTRIBUTES)){
+  if(!value||typeof value!=='object'||!attributeString(value.handle,16)||!/^[a-f\d]+$/iu.test(value.handle)
+   ||!attributeString(value.layer,255)||!attributeString(value.block,255)||!attributeString(value.tag,255)||!attributeString(value.value,1024)
+   ||!Array.isArray(value.position)||value.position.length!==3||!value.position.every(Number.isFinite)){
+   issues.push('CAD_NATIVE_ATTRIBUTE_UNCONFIRMED');continue;
+  }
+  const {handle,layer,block,position,tag,value:text}=value;
+  attributes.push({handle,layer,block,position:[position[0],position[1],position[2]],tag,value:text});
+ }
+ return attributes;
+}
+
 export async function buildCadResult(sourceHash:string,inventory:Inventory):Promise<CadResult>{
  const issues:string[]=['CAD_RENDER_PARTIAL','CAD_LAYER_VISIBILITY_UNCONFIRMED'];
+ const modelAttributes=readModelAttributes(inventory,issues);
  for(const r of inventory.xrefs||[])issues.push('CAD_XREF_UNRESOLVED:'+safe(r.name)+':'+safe(r.path||''));
  for(const [name,count] of Object.entries(inventory.types||{}))if(count&&name!=='Line')issues.push('CAD_UNSUPPORTED_ENTITY:'+safe(name));
  for(const request of inventory.fileRequestsDenied||[])issues.push('CAD_RESOURCE_DENIED:'+safe(request));
@@ -36,7 +59,7 @@ export async function buildCadResult(sourceHash:string,inventory:Inventory):Prom
   sheets.push({id:'cad:'+sourceHash+':'+i+':'+digest(name).slice(0,16),name,sourceHash,image,issues:[...new Set(sheetIssues)]});
  }
  if(!sheets.length)issues.push('CAD_LAYOUT_INVENTORY_EMPTY');
- return {sourceHash,status:'REQUIRES_REVIEW',sheets,issues:[...new Set(issues)]};
+ return {sourceHash,status:'REQUIRES_REVIEW',sheets,issues:[...new Set(issues)],...(modelAttributes.length?{modelAttributes}:{})};
 }
 export function attachCadModelPreview(result:CadResult,image:Buffer,issues:string[]):CadResult {
  return {...result,issues:[...new Set([...result.issues,...issues])],sheets:result.sheets.map(sheet=>sheet.name==='Model'?{...sheet,image,issues:[...new Set([...sheet.issues,...issues])]}:sheet)};
