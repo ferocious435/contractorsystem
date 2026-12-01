@@ -116,6 +116,32 @@ test('reading_detail_endpoint_checks_owner_project_and_unknown_parameters',async
  assert.equal(response.status,200);assert.equal(detail.text,literal);assert.equal(detail.textHash,digest(literal));assert.equal(detail.current,true);
  assert.equal((await route.POST(request({textHash:'9'.repeat(64)}))).status,404);
 });
+test('the source browser opens the latest partial MSG without changing declared or cited versions',async()=>{
+ const before={...saved(),title:'Survey.msg'},text='Native block ELEV 14.271',attempt=readingAssembly(text),prior=readingAssembly(oldText);
+ const body={id:'8'.repeat(64),kind:'MESSAGE',name:'message.msg',parentId:null,payloadHash:sourceHash,textRanges:[{start:0,end:oldText.length}],unitIds:[],status:'READ'};
+ Object.assign(prior.verification,{format:'MSG',msg:{sourceHash,parts:[body]}});
+ before.parsed_json.source_reading=prior.verification;
+ Object.assign(attempt.verification,{format:'MSG',complete:false,nativeComplete:false,msg:{sourceHash,parts:[]}});
+ const after={...before,...call('createReadingPatch',before,attempt)};
+ globalThis.__readingHistoryDb=database(after);
+ const response=await route.POST(request({preferLatestAttempt:true})),latest=await response.json();
+ assert.equal(response.status,200);
+ assert.equal(latest.text,text);
+ assert.equal(latest.current,false);
+ assert.equal(latest.ready,false);
+ assert.equal(latest.latestAttemptTextHash,digest(text));
+ assert.equal((await (await route.POST(request())).json()).text,oldText);
+ assert.equal((await (await route.POST(request({textHash:digest(oldText),quote:oldText}))).json()).text,oldText);
+ assert.equal((await route.POST(request({preferLatestAttempt:true,quote:oldText}))).status,400);
+ const legacy=structuredClone(after);
+ delete legacy.parsed_json.source_reading.latestAttemptTextHash;
+ globalThis.__readingHistoryDb=database(legacy);
+ assert.equal((await (await route.POST(request({preferLatestAttempt:true}))).json()).text,text);
+ const changed=structuredClone(after);
+ for(const version of changed.parsed_json.source_reading_history)if(version.textHash===digest(text))version.sourceHash='9'.repeat(64);
+ globalThis.__readingHistoryDb=database(changed);
+ assert.equal((await (await route.POST(request({preferLatestAttempt:true}))).json()).text,oldText);
+});
 test('full_verification_transcripts_are_available_when_the_source_is_opened',async()=>{
  const doc=sourceDocument();doc.parsed_json.source_reading_units=[{unitId:'pdf:1',views:[{reading:{text:'Quantity 12'},confirmation:{text:'Quantity 12'}}]}];
  globalThis.__readingHistoryDb=database(doc);

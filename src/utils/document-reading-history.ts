@@ -104,6 +104,19 @@ function readingVersions(saved:OwnedSourceDocument):ReadingTextVersion[] {
     return versions.filter((v,i)=>validReadingHash(v.sourceHash)&&versions.findIndex(other=>other.textHash===v.textHash&&other.sourceHash===v.sourceHash)===i);
 }
 
+export function latestReadingAttempt(saved:OwnedSourceDocument):ReadingTextVersion|null {
+    const current=currentVersion(saved),reading=current.reading;
+    if(!object(reading)||reading.version!==VISUAL_READING_VERSION||reading.format!=='MSG'||reading.complete!==false
+        ||reading.sourceHash!==current.sourceHash||reading.currentTextHash!==current.textHash
+        ||!Array.isArray(reading.issues)||!reading.issues.includes('MSG_CURRENT_TEXT_IS_PREVIOUS_VERSION'))return null;
+    const savedHash=reading.latestAttemptTextHash;
+    if(savedHash!==undefined&&!validReadingHash(savedHash))return null;
+    const history=readingVersions(saved).filter(version=>version.textHash!==current.textHash).reverse();
+    return history.find(version=>(savedHash===undefined||version.textHash===savedHash)&&object(version.reading)
+        &&version.reading.version===VISUAL_READING_VERSION&&version.reading.format==='MSG'&&version.reading.complete===false
+        &&version.reading.sourceHash===version.sourceHash&&version.reading.currentTextHash===version.textHash)??null;
+}
+
 export function createReadingPatch(saved:OwnedSourceDocument,reading:ReadingAssembly):DocumentReadingPatch {
     if(!validReadingHash(reading.verification.sourceHash)||saved.content_hash&&reading.verification.sourceHash!==saved.content_hash||reading.textHash!==hash(reading.text))throw Error('Reading does not match the saved source');
     const parsed=json(saved),previousReading=parsed.source_reading;
@@ -145,6 +158,8 @@ export function createReadingPatch(saved:OwnedSourceDocument,reading:ReadingAsse
             currentReading={...currentReading,complete:false,nativeComplete:false,msg,issues:[...currentReading.issues,'MSG_CURRENT_TEXT_IS_PREVIOUS_VERSION']};
         }
         currentReading={...currentReading,complete:false,nativeComplete:false,issues:[...new Set([...currentReading.issues,'MSG_CURRENT_TEXT_IS_PREVIOUS_VERSION'])]};
+        if(reading.text)currentReading.latestAttemptTextHash=reading.textHash;
+        else delete currentReading.latestAttemptTextHash;
         currentDescriptions=before.visualDescriptions||[];
     }
     return {extracted_text:text,extracted_text_hash:textHash,ocr_status:reading.verification.complete?'COMPLETED':'REQUIRES_REVIEW',processed_at:new Date().toISOString(),

@@ -37,7 +37,7 @@ function readModelAttributes(inventory:Inventory,issues:string[]):CadAttribute[]
  return attributes;
 }
 
-export async function buildCadResult(sourceHash:string,inventory:Inventory):Promise<CadResult>{
+export async function buildCadResult(sourceHash:string,inventory:Inventory,renderLinePreview=(svg:Buffer)=>sharp(svg).png().toBuffer()):Promise<CadResult>{
  const issues:string[]=['CAD_RENDER_PARTIAL','CAD_LAYER_VISIBILITY_UNCONFIRMED'];
  const modelAttributes=readModelAttributes(inventory,issues);
  for(const r of inventory.xrefs||[])issues.push('CAD_XREF_UNRESOLVED:'+safe(r.name)+':'+safe(r.path||''));
@@ -53,7 +53,8 @@ export async function buildCadResult(sourceHash:string,inventory:Inventory):Prom
     for(const l of lines)for(const p of [l.start,l.end]){minX=Math.min(minX,p[0]);maxX=Math.max(maxX,p[0]);minY=Math.min(minY,p[1]);maxY=Math.max(maxY,p[1]);}
     const w=Math.max(maxX-minX,1),h=Math.max(maxY-minY,1),scale=1800/Math.max(w,h),width=Math.max(20,Math.ceil(w*scale)+20),height=Math.max(20,Math.ceil(h*scale)+20);
     const paths=lines.map(l=>`<line x1="${10+(l.start[0]-minX)*scale}" y1="${10+(maxY-l.start[1])*scale}" x2="${10+(l.end[0]-minX)*scale}" y2="${10+(maxY-l.end[1])*scale}"/>`).join('');
-    image=await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="white"/><g stroke="black" stroke-width="1">${paths}</g></svg>`)).png().toBuffer();
+    const svg=Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="white"/><g stroke="black" stroke-width="1">${paths}</g></svg>`);
+    try{image=await renderLinePreview(svg);}catch{sheetIssues.push('CAD_LINE_PREVIEW_FAILED');}
    }else sheetIssues.push(lines.length?'CAD_LINE_LIMIT_EXCEEDED':'CAD_NO_SUPPORTED_VISIBLE_GEOMETRY');
   }else sheetIssues.push('CAD_LAYOUT_VIEWPORT_UNSUPPORTED');
   sheets.push({id:'cad:'+sourceHash+':'+i+':'+digest(name).slice(0,16),name,sourceHash,image,issues:[...new Set(sheetIssues)]});

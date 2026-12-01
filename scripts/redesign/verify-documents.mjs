@@ -48,6 +48,19 @@ test('historical reading is labelled and does not offer rereading over the old q
  const html=render(DocumentSourceView,{document,fullText:document.extracted_text,readingCurrent:false,onCompleteReading:async()=>{}});
  assert.match(visibleText(html),/גרסת הקריאה שאליה מפנה הציטוט/u);assert.ok(html.includes('Previous literal source'));assert.ok(!html.includes('השלמת קריאת המקור'));
 });
+test('the latest partial reading remains visibly partial and can be continued',()=>{
+ const document=sourceDocument({title:'Survey.msg',ocr_status:'REQUIRES_REVIEW',extracted_text:'ELEV 14.271'});
+ const html=render(DocumentSourceView,{document,fullText:document.extracted_text,readingCurrent:false,latestPartialReading:true,onCompleteReading:async()=>{}});
+ const text=visibleText(html);
+ assert.match(text,/מוצגת הקריאה החלקית האחרונה/u);
+ assert.match(text,/הקריאה לא הושלמה/u);
+ assert.match(text,/השלמת קריאת המקור/u);
+ assert.match(text,/ELEV 14\.271/u);
+ const versions=[{textHash:digest('Previous')},{textHash:digest('New attempt')}];
+ const picker=visibleText(render(DocumentReadingVersions,{versions,value:versions[1].textHash,latestAttemptTextHash:versions[1].textHash,onChange(){}}));
+ assert.match(picker,/קריאה שמורה/u);
+ assert.match(picker,/קריאה חלקית אחרונה/u);
+});
 test('document job display distinguishes reading preparation, verified units and analysis',()=>{
  assert.match(documentJobStatusText({state:'RUNNING',operation:'read_source',progress:{phase:'reading',completedUnits:2,totalUnits:5}}),/2 \/ 5/u);
  assert.match(documentJobStatusText({state:'RUNNING',operation:'analyze',progress:{phase:'analysis',completedUnits:0,totalUnits:1}}),/מנתח/u);

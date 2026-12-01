@@ -45,3 +45,16 @@ test('local model attributes preserve point labels, decimals and their insertion
  assert.equal(result.status,'REQUIRES_REVIEW');
  assert.ok(result.issues.includes('CAD_NATIVE_ATTRIBUTE_UNCONFIRMED'));
 });
+
+test('a failed line image leaves native point attributes and allows independent previews',async()=>{
+ const {buildCadResult,attachCadModelPreview}=await m(),attribute={handle:'2AC',layer:'Survey',block:'Point',position:[120,315,14],tag:'ELEV',value:'14.000'};
+ const result=await buildCadResult(hash('point'),inv({attributes:[attribute]}),async()=>{throw Error('render failed');});
+ assert.deepEqual(result.modelAttributes,[attribute]);
+ const model=()=>result.sheets.find(sheet=>sheet.name==='Model');
+ assert.equal(model().image,null);
+ assert.ok(model().issues.includes('CAD_LINE_PREVIEW_FAILED'));
+ assert.equal(result.status,'REQUIRES_REVIEW');
+ const recovered=attachCadModelPreview(result,Buffer.from('independent preview'),[]);
+ assert.ok(recovered.sheets.find(sheet=>sheet.name==='Model').image);
+ assert.deepEqual(recovered.modelAttributes,[attribute]);
+});

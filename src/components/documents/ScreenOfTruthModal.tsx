@@ -27,10 +27,10 @@ export interface ScreenOfTruthModalProps {
     sourceContext?: SourceContext | null;
 }
 
-export function DocumentReadingVersions({versions,value,onChange}:{versions:Array<{textHash:string}>;value:string;onChange:(hash:string)=>void}){
+export function DocumentReadingVersions({versions,value,onChange,latestAttemptTextHash}:{versions:Array<{textHash:string}>;value:string;onChange:(hash:string)=>void;latestAttemptTextHash?:string}){
     if(versions.length<2)return null;
     return <label className="ti-field"><span>גרסת הקריאה</span><select aria-label="גרסת הקריאה" value={value} onChange={event=>onChange(event.currentTarget.value)}>
-        {versions.map((version,index)=><option key={version.textHash} value={version.textHash}>{index===0?'קריאה עדכנית':`קריאה קודמת ${index}`}</option>)}
+        {versions.map((version,index)=><option key={version.textHash} value={version.textHash}>{version.textHash===latestAttemptTextHash?'קריאה חלקית אחרונה':index===0?(latestAttemptTextHash?'קריאה שמורה':'קריאה עדכנית'):`קריאה קודמת ${index}`}</option>)}
     </select></label>;
 }
 
@@ -227,7 +227,8 @@ export default function ScreenOfTruthModal({ document: doc, projectId, onClose, 
     const hasSourceContext=Boolean(sourceContext);
     useEffect(()=>{
         const controller=new AbortController();setReadingDetail(null);setReadingError(null);
-        const page=normalizeDocumentPage(sourceContext?.page),query={...(selectedReading?{textHash:selectedReading}:{...(sourceContext?.textHash?{textHash:sourceContext.textHash}:{}),...(sourceContext?.quote?{quote:sourceContext.quote}:{}),...(page?{page}:{})}),...(requestedPartId?{partId:requestedPartId}:{})};
+        const page=normalizeDocumentPage(sourceContext?.page),preferLatest=!hasSourceContext&&!selectedReading&&!requestedPartId;
+        const query={...(preferLatest?{preferLatestAttempt:true as const}:{}),...(selectedReading?{textHash:selectedReading}:{...(sourceContext?.textHash?{textHash:sourceContext.textHash}:{}),...(sourceContext?.quote?{quote:sourceContext.quote}:{}),...(page?{page}:{})}),...(requestedPartId?{partId:requestedPartId}:{})};
         void fetchDocumentReading(projectId,doc.id,query,controller.signal).then(detail=>{if(!controller.signal.aborted)setReadingDetail(detail);})
             .catch(()=>{if(!controller.signal.aborted&&(hasSourceContext||selectedReading))setReadingError('לא נמצאה גרסת קריאה חד-משמעית לציטוט הזה. קובץ המקור זמין לפתיחה.');});
         return()=>controller.abort();
@@ -240,6 +241,9 @@ export default function ScreenOfTruthModal({ document: doc, projectId, onClose, 
     const sourceDocument=shownReading?{...doc,extracted_text:shownReading.text,extracted_text_hash:shownReading.textHash,parsed_json:{...doc.parsed_json,source_reading:shownReading.reading,source_reading_visual_descriptions:shownReading.visualDescriptions}}:doc;
     const attachmentPreview=useMemo(()=>msgPartPreview(shownReading,projectId,doc.id),[shownReading,projectId,doc.id]);
     const selectMsgPart=useCallback((partId:string)=>{setSelectedReading(shownReading?.textHash||sourceContext?.textHash||doc.extracted_text_hash||null);setSelectedMsgPart(partId);},[shownReading?.textHash,sourceContext?.textHash,doc.extracted_text_hash]);
+    const chooseReading=(hash:string)=>{setSelectedMsgPart(undefined);setSelectedReading(hash);};
+    const completeReading=onCompleteReading?async()=>{setSelectedReading(null);setSelectedMsgPart(undefined);await onCompleteReading();}:undefined;
+    const latestPartialReading=Boolean(shownReading?.latestAttemptTextHash&&shownReading.textHash===shownReading.latestAttemptTextHash&&!hasSourceContext);
     const shownDescriptions=shownReading?.part?shownReading.visualDescriptions.filter(description=>shownReading.part!.unitIds.includes(description.unitId)):shownReading?.visualDescriptions;
     const warningSystemErrors = Array.isArray(jsonData.warnings)
         ? jsonData.warnings
@@ -342,10 +346,10 @@ export default function ScreenOfTruthModal({ document: doc, projectId, onClose, 
     return <Dialog open labelledBy="source-dialog-title" onClose={onClose} className="ti-source-dialog">
         <header className="ti-dialog__header"><div><h2 id="source-dialog-title" className="ti-section-title"><BidiText kind="file" value={doc.title || 'מסמך ללא שם'} /></h2><p className="ti-meta">סקירת המקור והנתונים שנשמרו</p></div><Button aria-label="סגירה" onClick={onClose}><X size={18} aria-hidden="true" /></Button></header>
         {sourceContext && <section className="ti-source-reference" aria-label="ההפניה למקור"><p className="ti-meta">{contextPage ? <>עמוד בהפניה: <BidiText kind="code" value={String(contextPage)}/></> : 'לא צוין עמוד בהפניה.'}</p>{sourceContext.quote && <details><summary>ציטוט שהועבר מההערכה</summary><blockquote>{sourceContext.quote}</blockquote></details>}</section>}
-        {readingDetail&&<DocumentReadingVersions versions={readingDetail.versions} value={selectedReading||readingDetail.textHash} onChange={setSelectedReading}/>}
+        {readingDetail&&<DocumentReadingVersions versions={readingDetail.versions} value={selectedReading||readingDetail.textHash} onChange={chooseReading} latestAttemptTextHash={readingDetail.latestAttemptTextHash}/>}
         {sourceContext?.quote&&shownReading&&!shownReading.text.includes(sourceContext.quote)&&<Feedback tone="warning">הציטוט שבהפניה אינו מופיע בגרסת הקריאה שנבחרה.</Feedback>}
         <div className="ti-source-dialog__columns">
-            <DocumentSourceView document={sourceDocument} fullText={readablePreviewText} visualDescriptions={shownDescriptions} readingCurrent={shownReading?.current??!selectedReading} sourceReadError={readingError||sourceReadError} onRetryRead={onRetryRead} retryingRead={retryingRead} onCompleteReading={onCompleteReading} completingReading={completingReading} previewUrl={withSourcePage(previewUrl, contextPage, pdfSource)} previewKind={previewKind} previewError={previewError ? 'לא הצלחנו לטעון את קובץ המקור בתצוגה מקדימה.' : null} sourceUrl={withSourcePage(sourceUrl, contextPage, pdfSource)} selectedMsgPartId={shownReading?.part?.id||requestedPartId} onSelectMsgPart={selectMsgPart}/>
+            <DocumentSourceView document={sourceDocument} fullText={readablePreviewText} visualDescriptions={shownDescriptions} readingCurrent={shownReading?.current??!selectedReading} latestPartialReading={latestPartialReading} sourceReadError={readingError||sourceReadError} onRetryRead={onRetryRead} retryingRead={retryingRead} onCompleteReading={completeReading} completingReading={completingReading} previewUrl={withSourcePage(previewUrl, contextPage, pdfSource)} previewKind={previewKind} previewError={previewError ? 'לא הצלחנו לטעון את קובץ המקור בתצוגה מקדימה.' : null} sourceUrl={withSourcePage(sourceUrl, contextPage, pdfSource)} selectedMsgPartId={shownReading?.part?.id||requestedPartId} onSelectMsgPart={selectMsgPart}/>
             <section className="ti-source-analysis" aria-label="תוצאת הניתוח"><h3 className="ti-section-title">מה המערכת הבינה מהמסמך</h3>
                 {jsonData.analysis_stale===true&&<Feedback tone="warning">קריאת המקור השתנתה מאז הניתוח הזה. הנתונים הידניים נשמרו; יש לבדוק אותם מול הטקסט העדכני.</Feedback>}
                 {hasSystemError && <Feedback tone="warning" title={isAlreadyValidated ? 'האישור הידני נשמר; ניתוח AI לא הושלם' : 'ניתוח AI לא הושלם'}>{getSystemErrorText(systemErrors, jsonData.system_error)}</Feedback>}

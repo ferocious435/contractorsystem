@@ -34,9 +34,9 @@ function readingText(value: string) {
   return <pre>{chunks.map((text,index)=><span className="ti-source-text__chunk" dir="auto" key={index}>{text}</span>)}</pre>;
 }
 
-export function DocumentSourceView({ document, fullText, visualDescriptions, readingCurrent=true, previewUrl, previewKind, previewError, sourceUrl, sourceReadError, onRetryRead, retryingRead, onCompleteReading, completingReading, onPreview, canValidate, validating, validationDisabledReason, validationError, onValidate, selectedMsgPartId, onSelectMsgPart }: {
+export function DocumentSourceView({ document, fullText, visualDescriptions, readingCurrent=true, latestPartialReading=false, previewUrl, previewKind, previewError, sourceUrl, sourceReadError, onRetryRead, retryingRead, onCompleteReading, completingReading, onPreview, canValidate, validating, validationDisabledReason, validationError, onValidate, selectedMsgPartId, onSelectMsgPart }: {
   document: ProjectDocument; fullText?: string | null; previewUrl?: string | null; previewKind?: 'pdf' | 'image' | 'text' | 'office' | 'unsupported'; previewError?: string | null; sourceUrl?: string | null;
-  visualDescriptions?:VisualDescription[];readingCurrent?:boolean;
+  visualDescriptions?:VisualDescription[];readingCurrent?:boolean;latestPartialReading?:boolean;
   selectedMsgPartId?:string|null;onSelectMsgPart?:(partId:string)=>void;
   sourceReadError?: string | null; onRetryRead?(): Promise<void>; retryingRead?: boolean;
   onCompleteReading?():Promise<void>;completingReading?:boolean;
@@ -101,7 +101,8 @@ export function DocumentSourceView({ document, fullText, visualDescriptions, rea
       <p>{ownerLength.location}</p>
       <a className="ti-button ti-button--secondary" href={ownerLengthLink} target="_blank" rel="noreferrer">{`פתיחת עמוד ${ownerLength.page} במקור`}</a>
     </Feedback>}
-    {!readingCurrent&&<Feedback tone="info">מוצגת גרסת הקריאה שאליה מפנה הציטוט. הקריאה העדכנית של המסמך נשמרה בנפרד.</Feedback>}
+    {latestPartialReading?<Feedback tone="info">מוצגת הקריאה החלקית האחרונה. הקריאה השמורה זמינה בבורר הגרסאות.</Feedback>
+      :!readingCurrent&&<Feedback tone="info">מוצגת גרסת הקריאה שאליה מפנה הציטוט. הקריאה העדכנית של המסמך נשמרה בנפרד.</Feedback>}
     <div className="ti-source-states"><StatusChip tone="neutral">הקובץ נשמר</StatusChip>{document.ai_status === 'VALIDATED' && <StatusChip tone="success">אושר ידנית</StatusChip>}<StatusChip tone={readiness.extractionComplete ? 'info' : 'warning'}>{readiness.extractionComplete ? brandingUnits.length?'תוכן המסמך נקרא':'הטקסט נקרא' : 'הקריאה לא הושלמה'}</StatusChip><StatusChip tone={aiIncomplete ? 'warning' : 'neutral'}>{aiIncomplete ? 'ניתוח AI לא הושלם' : analysisComplete ? 'ניתוח הושלם' : 'השלמת ניתוח נבדקת בנפרד'}</StatusChip></div>
     {brandingUnits.length>0&&<p className="ti-meta" data-source-branding="recognized">סמלילים וסימני מיתוג זוהו חזותית; אינם הוראות או תנאים בפרויקט.</p>}
     {recognitionNotes.length>0&&<ul aria-label="הערות זיהוי שאינן מעכבות קריאה">{recognitionNotes.map(note=><li key={note}>{note}</li>)}</ul>}
@@ -126,7 +127,7 @@ export function DocumentSourceView({ document, fullText, visualDescriptions, rea
     </div>}
     {!readiness.extractionComplete && <Feedback tone="warning">שלמות קריאת המקור טרם אומתה. אישור ידני אינו מעיד שכל העמודים נקראו.</Feedback>}
     {(pdf||isWord)&&!visual&&readiness.extractionComplete&&<Feedback tone="warning">הטקסט נקרא; תוכן התמונות והתרשימים טרם נבדק חזותית.</Feedback>}
-    {readingCurrent&&(!readiness.extractionComplete||(pdf||isWord)&&!visual||/\.xlsx$/iu.test(document.title||'')&&!visual?.xlsxRowsAvailable&&!visual?.xlsx)&&onCompleteReading&&<Button onClick={onCompleteReading} pending={completingReading} busyLabel="קורא את המקור…">השלמת קריאת המקור</Button>}
+    {(readingCurrent||latestPartialReading)&&(!readiness.extractionComplete||(pdf||isWord)&&!visual||/\.xlsx$/iu.test(document.title||'')&&!visual?.xlsxRowsAvailable&&!visual?.xlsx)&&onCompleteReading&&<Button onClick={onCompleteReading} pending={completingReading} busyLabel="קורא את המקור…">השלמת קריאת המקור</Button>}
     {visualMatches&&document.project_id&&document.content_hash&&document.extracted_text_hash&&Array.isArray(visual?.units)&&<DocumentReadingFragments documentId={document.id} projectId={document.project_id} sourceHash={document.content_hash} textHash={document.extracted_text_hash} units={visual.units as VerifiedUnit[]} sourceUnits={units as RegistryUnit[]}/>}
     {marker && <Feedback tone="warning" title={marker === 'DRAFT' ? 'טיוטה' : 'קטע מתוך מסמך'}>המקור מסומן כך במפורש ואינו הוראה מחייבת מאומתת. יש לבדוק את הגרסה המלאה ואת הקשר המסמך.</Feedback>}
     {previewError && <Feedback tone="warning">{previewError}</Feedback>}

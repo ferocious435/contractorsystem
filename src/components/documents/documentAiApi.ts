@@ -33,7 +33,7 @@ export async function fetchSavedDocument(projectId:string,documentId:string,sign
     if(!response.ok||!record(body)||body.success!==true||!Array.isArray(body.documents))throw new Error('SAVED_DOCUMENT_READ_FAILED');
     const document=body.documents.find(value=>record(value)&&value.id===documentId&&value.project_id===projectId);if(!document)throw new Error('SAVED_DOCUMENT_NOT_FOUND');return document as ProjectDocument;
 }
-export async function fetchDocumentReading(projectId:string,documentId:string,query:{textHash?:string;quote?:string;page?:number;partId?:string}={},signal?:AbortSignal):Promise<ReadingDetail>{
+export async function fetchDocumentReading(projectId:string,documentId:string,query:{textHash?:string;quote?:string;page?:number;partId?:string;preferLatestAttempt?:true}={},signal?:AbortSignal):Promise<ReadingDetail>{
     const response=await fetch('/api/documents/reading',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({projectId,documentId,...query}),signal,cache:'no-store'}),body:unknown=await response.json();
     signal?.throwIfAborted();if(!response.ok||!record(body)||typeof body.text!=='string'||typeof body.textHash!=='string'||typeof body.sourceHash!=='string'
         ||!Array.isArray(body.visualDescriptions)||!Array.isArray(body.versions)||typeof body.current!=='boolean'

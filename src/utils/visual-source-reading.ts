@@ -54,7 +54,7 @@ export type RegistryUnit = {
 export type VisualReadingVerification = {
     version:typeof VISUAL_READING_VERSION;sourceHash:string;currentTextHash:string;manifestHash:string;
     format:SourceManifest['format'];nativeComplete:boolean;expectedUnits:RegistryUnit[];issues:string[];complete:boolean;
-    createdBy:{jobId:string;rulesVersion:string;profileRevision:number};msg?:MsgReadingProof;
+    createdBy:{jobId:string;rulesVersion:string;profileRevision:number};msg?:MsgReadingProof;latestAttemptTextHash?:string;
     xlsx?:{version:'xlsx-source-v2';rows:XlsxNativeRow[];rowsHash:string;signature:string};
 };
 export type OwnedSourceDocument = DocumentSourceInput & Record<string,unknown> & {
@@ -66,7 +66,7 @@ export type VisualDescription = {unitId:string;location:ReadingLocation;text:str
 export type ReadingAssembly = {text:string;textHash:string;verification:VisualReadingVerification;units:VerifiedUnit[];visualDescriptions:VisualDescription[]};
 export type DocumentReadingPatch = {extracted_text:string;extracted_text_hash:string;ocr_status:'COMPLETED'|'REQUIRES_REVIEW';parsed_json:Record<string,unknown>;processed_at:string};
 export type EffectiveDocumentReading = {text:string;textHash:string;sourceHash:string;visualDescriptions:VisualDescription[];ready:boolean};
-export type ReadingDetail = EffectiveDocumentReading & {current:boolean;reading:unknown;versions:Array<Omit<ReadingTextVersion,'text'|'reading'>>;part?:MsgReadingPart};
+export type ReadingDetail = EffectiveDocumentReading & {current:boolean;reading:unknown;versions:Array<Omit<ReadingTextVersion,'text'|'reading'>>;latestAttemptTextHash?:string;part?:MsgReadingPart};
 export type DocumentJobOptions = {signal?:AbortSignal;onAccepted?:(job:JobDto)=>void;onProgress?:(job:JobDto)=>void};
 
 const object = (value:unknown):value is Record<string,unknown> => Boolean(value)&&typeof value==='object'&&!Array.isArray(value);
