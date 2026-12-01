@@ -7,9 +7,28 @@ import {normalizeReadingTypography} from '@/utils/visual-source-response';
 import {readEstimateItemCode} from '@/utils/verified-estimate';
 import {findPositionedDifference,confirmPositionedReading,matchingPrintedWitnesses} from '@/server/documents/pdf-positioned-text.server';
 import {agreedEstimateHeader,alignFragmentLines,ESTIMATE_CONTEXT_REASON,STAGED_ESTIMATE_REASON,fragmentAddressKey,fragmentBlocks,fragmentValuesEqual,planFragmentTargets,primaryFragmentReading,uncertaintyQuote,quoteOccurrences,
-    type FragmentProof,type FragmentResponse,type FragmentTarget,type FragmentValue,type FragmentRenderer} from '@/utils/visual-fragment-contracts';
+    type FragmentAttempt,type FragmentProof,type FragmentResponse,type FragmentTarget,type FragmentValue,type FragmentRenderer} from '@/utils/visual-fragment-contracts';
 
 const digest=(value:string|Uint8Array)=>createHash('sha256').update(value).digest('hex');
+const textAnchorKey=(text:string)=>normalizeReadingTypography(text).replace(/(?<=\p{L})\s+(?=[,.;!?])/gu,'');
+function sameAnchorText(first:FragmentValue,second:FragmentValue):boolean {
+    return typeof first==='string'&&typeof second==='string'
+        ?textAnchorKey(first)===textAnchorKey(second)
+        :fragmentValuesEqual(first,second);
+}
+function boundFocusImage(value:unknown,region:import('@/utils/visual-source-reading').Rect):boolean {
+    if(!record(value)||typeof value.id!=='string'||!validReadingHash(value.sha256)||!Number.isSafeInteger(value.width)||!Number.isSafeInteger(value.height)
+        ||Number(value.width)<1||Number(value.height)<1||Number(value.width)*Number(value.height)>16_000_000||!validReadingRect(value.rect))return false;
+    const r=value.rect;
+    return r.x>=region.x-1e-9&&r.y>=region.y-1e-9&&r.x+r.width<=region.x+region.width+1e-9&&r.y+r.height<=region.y+region.height+1e-9
+        &&r.width*r.height<region.width*region.height;
+}
+export async function verifyFragmentFocus(proof:Pick<FragmentAttempt,'target'|'rect'|'focusImage'>,unit:ReadingUnit,render:FragmentRenderer):Promise<boolean> {
+    if(proof.focusImage===undefined)return true;
+    if(proof.target.address.kind!=='line'||!boundFocusImage(proof.focusImage,proof.rect))return false;
+    const focus=await render(unit,proof.focusImage.rect);
+    return Boolean(focus&&digest(focus.bytes)===focus.sha256&&canonicalFragmentJson({...focus,bytes:undefined})===canonicalFragmentJson(proof.focusImage));
+}
 export function canonicalFragmentJson(value:unknown):string {
     const sort=(v:unknown):unknown=>Array.isArray(v)?v.map(sort):record(v)?Object.fromEntries(Object.keys(v).sort().map(key=>[key,sort(v[key])])):v;
     return JSON.stringify(sort(value));
@@ -50,7 +69,7 @@ function response(value:unknown,target:FragmentTarget):FragmentResponse|null {
         }
     }
     const blocks=new Map(parsed.blocks.map(block=>[block.id,block.value]));
-    const exact=(anchor:FragmentTarget['anchors'][number])=>fragmentValuesEqual(blocks.get(anchor.id)!,anchor.value);
+    const exact=(anchor:FragmentTarget['anchors'][number])=>sameAnchorText(blocks.get(anchor.id)!,anchor.value);
     if(target.anchors.every(exact))return parsed;
     if(target.address.kind!=='table-row')return null;
 
@@ -156,7 +175,7 @@ export function stagedTextWitness(values:[FragmentValue,FragmentValue],base:Veri
 export function attemptReadings(raw:[string,string],target:FragmentTarget){
     try{
         const first=response(JSON.parse(raw[0]),target),second=response(JSON.parse(raw[1]),target);
-        if(!first||!second||first.blocks.some((b,i)=>b.id!==second.blocks[i].id||b.id!==target.id&&!fragmentValuesEqual(b.value,second.blocks[i].value)))return null;
+        if(!first||!second||first.blocks.some((b,i)=>b.id!==second.blocks[i].id||b.id!==target.id&&!sameAnchorText(b.value,second.blocks[i].value)))return null;
         return {readings:[first,second] as [FragmentResponse,FragmentResponse],values:[first,second].map(r=>r.blocks.find(b=>b.id===target.id)!.value) as [FragmentValue,FragmentValue]};
     }catch{return null;}
 }
@@ -170,6 +189,7 @@ export function verifyStoredFragmentProof(value:unknown,scope:ReadingScope,unit:
             ||!validReadingRect(value.rect)||!validReadingRect(value.image.rect)||canonicalFragmentJson(value.rect)!==canonicalFragmentJson(value.image.rect)
             ||!validReadingHash(value.image.sha256)||typeof value.image.id!=='string'||!Number.isSafeInteger(value.image.width)||Number(value.image.width)<=0
             ||!Number.isSafeInteger(value.image.height)||Number(value.image.height)<=0||Number(value.image.width)*Number(value.image.height)>16_000_000
+            ||value.focusImage!==undefined&&(target.address.kind!=='line'||!boundFocusImage(value.focusImage,value.rect))
             ||!Array.isArray(value.raw)||value.raw.length!==2||!value.raw.every(r=>typeof r==='string'&&Buffer.byteLength(r)<=4*1024*1024)
             ||!Array.isArray(value.readings)||value.readings.length!==2||!validBase(unit,base))return null;
         const planned=planFragmentTargets(unit,base).targets.find(t=>t.id===target.id);
@@ -268,6 +288,7 @@ export async function verifyFragmentImages(value:VerifiedUnit,unit:ReadingUnit,s
     return true;
 }
 export async function verifyPositionedImage(proof:FragmentProof,unit:ReadingUnit,render:FragmentRenderer,base?:VerifiedUnit):Promise<boolean>{
+    if(!await verifyFragmentFocus(proof,unit,render))return false;
     if(proof.target.reason===STAGED_ESTIMATE_REASON){
         const address=proof.target.address;
         if(!base||address.kind!=='table-row'||!Array.isArray(proof.value))return false;
@@ -321,7 +342,8 @@ export async function verifyPositionedImage(proof:FragmentProof,unit:ReadingUnit
     if(canonicalFragmentJson(match)!==canonicalFragmentJson(witness.match))return false;
     if(witness.support){
         const supporting=await render(unit,witness.support.rect);
-        if(!supporting||digest(supporting.bytes)!==supporting.sha256||canonicalFragmentJson({...supporting,bytes:undefined})!==canonicalFragmentJson(witness.support.image))return false;
+        if(!supporting||digest(supporting.bytes)!==supporting.sha256||canonicalFragmentJson({...supporting,bytes:undefined})!==canonicalFragmentJson(witness.support.image)
+            ||!await verifyFragmentFocus(witness.support,unit,render))return false;
     }
     const image=await render(unit,witness.match.line.rect);
     return Boolean(image&&digest(image.bytes)===image.sha256&&canonicalFragmentJson({...image,bytes:undefined})===canonicalFragmentJson(witness.image));

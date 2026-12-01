@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {fragmentReadingFixture,digest} from './codex-runtime/visual-reading-fixtures.mjs';
 import {planFragmentTargets} from '../src/utils/visual-fragment-contracts.ts';
+import {verifyFragmentImages} from '../src/server/ai/visual-fragment-proof.server.ts';
 const api=await import('../src/server/ai/visual-fragment-reader.server.ts').catch(error=>{if(error.code==='ERR_MODULE_NOT_FOUND')return {};throw error;});
 const read=async args=>{assert.equal(typeof api.readTargetedFragments,'function','Missing bounded independent fragment reader');return api.readTargetedFragments(args);};
 async function temporary(action){const root=await fs.mkdtemp(path.join(os.tmpdir(),'contractor-fragment-')),previous=process.env.LOCALAPPDATA;process.env.LOCALAPPDATA=root;try{return await action(root);}finally{if(previous===undefined)delete process.env.LOCALAPPDATA;else process.env.LOCALAPPDATA=previous;assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir())+path.sep));await fs.rm(root,{force:true,recursive:true});}}
@@ -51,6 +52,70 @@ test('clipped_context_stays_partial',async()=>temporary(async()=>{
   const f=await fragmentReadingFixture(),h=harness(f,(v,{locating})=>{if(!locating)change(v);}),result=await read(h.args);
   assert.equal(result.complete,false);assert.equal(result.composition.proofs.length,0);assert.deepEqual(result.views,f.base.views);assert.equal(result.composition.attempts?.[0]?.raw.length,2);
  }
+}));
+test('text rereads include both physical lines of a wrapped anchor and keep the nearby table out of the target',async()=>temporary(async()=>{
+ const {unitReadingLiteral}=await import('../src/server/ai/visual-reading-cache.server.ts');
+ const f=await fragmentReadingFixture(),view=f.base.views[0];
+ const before='Section 28.1 — Rules for the price of additional work';
+ const after='The contractor requests confirmation of the proposal.';
+ view.reading.text=[before,'The allowance is 12%.',after].join('\n');
+ view.confirmation.text=[before,'The allowance is 6%.',after].join('\n');
+ view.textHash=digest(unitReadingLiteral(view.reading));
+ view.confirmationHash=digest(unitReadingLiteral(view.confirmation));
+ f.base.text=unitReadingLiteral(view.reading);f.base.textHash=view.textHash;
+ view.confirmation.tables=structuredClone(view.reading.tables);
+ view.confirmationHash=digest(unitReadingLiteral(view.confirmation));
+ const h=harness(f),[target]=h.targets;
+ assert.equal(target.id,'fragment:line:1');
+ let shown;
+ const render=h.args.render;
+ h.args.render=async(unit,area)=>{if(area.width>0.5)shown=area;return render(unit,area);};
+ let observations=0;
+ h.args.execution.generate=async input=>{
+  if(input.outputSchema.properties.regions){
+   return JSON.stringify({regions:[{targetId:target.id,rect:{x:0.16,y:0.475,width:0.69,height:0.42},focus:{x:0.31,y:0.5,width:0.35,height:0.12}}],unlocated:[]});
+  }
+  const result=response(f,target);
+  const metadata=JSON.parse(input.text.split('\nFRAGMENT TASK: ')[1]);
+  // The first printed line extends slightly above and right of the locator's initial box.
+  if(shown.y>0.47||shown.x+shown.width<0.86) result.blocks[0].value='Rules for the price of additional work';
+  else if(++observations===1)result.blocks[2].value='The contractor requests confirmation of the proposal .';
+  // In the combined crop, a table lies between the target paragraph and the next anchor.
+  if(input.images.length!==2||!metadata.focus||!metadata.anchors.every(a=>a.role))result.blocks[1].value=['The allowance','12%'];
+  return JSON.stringify(result);
+ };
+ const result=await read(h.args);
+ assert.equal(result.complete,true);
+ assert.deepEqual(result.composition.proofs.map(p=>p.value),['The allowance is 12%.']);
+ assert.equal(result.tables[0][2][1],'כ570');
+ assert.equal(await verifyFragmentImages(result,f.unit,f.scope,h.args.render),true);
+ assert.equal(await verifyFragmentImages(result,f.unit,f.scope,(unit,area)=>area.width<0.5?null:render(unit,area)),false);
+}));
+test('an enlarged map label stays separate from the preceding label in the same callout',async()=>temporary(async()=>{
+ const {unitReadingLiteral}=await import('../src/server/ai/visual-reading-cache.server.ts');
+ const f=await fragmentReadingFixture(),view=f.base.views[0];
+ view.confirmation.tables=structuredClone(view.reading.tables);
+ view.reading.text='Station identifier\nFlight: 24 July 2024\nThe site boundary is marked on the map.';
+ view.confirmation.text='Station identifier\nFlight: 24 June 2024\nThe site boundary is marked on the map.';
+ view.textHash=digest(unitReadingLiteral(view.reading));view.confirmationHash=digest(unitReadingLiteral(view.confirmation));
+ f.base.text=unitReadingLiteral(view.reading);f.base.textHash=view.textHash;
+ const h=harness(f),[target]=h.targets,render=h.args.render;
+ let detail;
+ h.args.render=async(unit,area)=>{if(area.width<0.1)detail=area;return render(unit,area);};
+ h.args.execution.generate=async input=>{
+  if(input.outputSchema.properties.regions)return JSON.stringify({regions:[{
+   targetId:target.id,rect:{x:0.21,y:0.318,width:0.64,height:0.111},focus:{x:0.57,y:0.325,width:0.05,height:0.005},
+  }],unlocated:[]});
+  const result=response(f,target);
+  if(detail.y<0.3235){
+   result.blocks[1].value='Station identifier Flight: 24 July 2024';
+   result.uncertainties.push('The preceding label has been merged into the target.');
+  }
+  return JSON.stringify(result);
+ };
+ const result=await read(h.args);
+ assert.equal(result.complete,true);
+ assert.deepEqual(result.composition.proofs.map(p=>p.value),['Flight: 24 July 2024']);
 }));
 test('locator_is_not_a_reading',async()=>temporary(async()=>{
  const f=await fragmentReadingFixture(),h=harness(f,(v,{locating})=>{if(!locating)v.uncertainties=['The substantive row remains unreadable'];}),result=await read(h.args);
