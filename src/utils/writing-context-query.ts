@@ -5,6 +5,10 @@ export function asksForPricingAuthority(question:string):boolean {
     return /תנאי\s+(?:ה?תשלום|ה?חוזה)|(?:אישור|הוראה)\s+(?:סופי|כתוב[ה]?)|פרק\s+\d|תחולת\s+(?:ה?מחיר(?:ים|ון)?|ה?תערי[ףפ]ים?|ה?תעריף)|(?:איזה|בחירת)\s+מחירון|payment\s+terms|contract\s+conditions|(?:rate|price)\s+applicability|условия\s+(?:оплаты|договора)|применимост[ьи]\s+расцен/u.test(question.toLowerCase());
 }
 
+export function asksForXlsxAmounts(question:string):boolean {
+    return /(?:מחיר|תחשיב|תמחור|סכו[םמ]|עלות|מע[״'"]?מ|תשלום|תערי[ףפ]|השוואה|השוו|מה ההבדל|פער|(?:price|pricing|rate|amount|total|vat|cost|difference|compare)\b|цен[аыуе]|стои?мост|сумм|ндс|разниц|сравн|расхожд)/iu.test(question);
+}
+
 export function writingRetrievalQuery(question:string):string{
     const hints=new Set<string>();
     for(const match of question.matchAll(/([א-ת]{1,5})[״"׳']([א-ת]{1,3})/gu)){

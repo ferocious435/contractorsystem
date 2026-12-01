@@ -2,6 +2,7 @@ import type {DocumentSourceInput, RenderedEmptyPageProof} from './document-sourc
 import type {JobDto} from '../server/ai/contracts';
 import type {MsgReadingProof,MsgReadingPart} from './msg-source-types';
 import {assessMsgReadingProof} from './msg-reading-proof';
+import type {XlsxNativeRow} from './xlsx-row-evidence';
 import type {FragmentComposition,FragmentSummary} from './visual-fragment-contracts';
 
 export const VISUAL_READING_VERSION = 'visual-source-reading-v2';
@@ -54,6 +55,7 @@ export type VisualReadingVerification = {
     version:typeof VISUAL_READING_VERSION;sourceHash:string;currentTextHash:string;manifestHash:string;
     format:SourceManifest['format'];nativeComplete:boolean;expectedUnits:RegistryUnit[];issues:string[];complete:boolean;
     createdBy:{jobId:string;rulesVersion:string;profileRevision:number};msg?:MsgReadingProof;
+    xlsx?:{version:'xlsx-source-v2';rows:XlsxNativeRow[];rowsHash:string;signature:string};
 };
 export type OwnedSourceDocument = DocumentSourceInput & Record<string,unknown> & {
     id:string;project_id:string;extracted_text_hash?:string|null;storage_bucket?:string|null;

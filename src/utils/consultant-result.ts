@@ -1,9 +1,10 @@
 import {record,validUuid} from '@/server/ai/contracts';
 import type {LetterSourceRef} from './letter-draft-types';
+import {savedConsultantXlsxSources,type ConsultantXlsxSource} from './consultant-xlsx-sources';
 import {parsePrintedBoqRows} from './printed-boq-rows';
 /** Stored business replies remain intact. Only program-added evidence is folded
  * away for reading; an older reply can be reopened without another model turn. */
-export function consultantDisplay(value:unknown):{content:string;details?:string;boqRows?:import('./consultant-boq').ConsultantBoqRow[];estimateSources?:LetterSourceRef[]}{
+export function consultantDisplay(value:unknown):{content:string;details?:string;boqRows?:import('./consultant-boq').ConsultantBoqRow[];estimateSources?:LetterSourceRef[];xlsxSources?:ConsultantXlsxSource[]}{
     if(!record(value)||typeof value.response!=='string')return {content:''};
     if(value.displayVersion==='consultant-v2'){
         const boqRows=savedConsultantBoqRows(value);
@@ -11,7 +12,8 @@ export function consultantDisplay(value:unknown):{content:string;details?:string
             record(source)&&validUuid(source.documentId)&&source.status==='VERIFIED'&&typeof source.quote==='string'&&record(source.fragment)
             &&[source.textHash,source.fragment.sourceHash,source.fragment.proofHash,source.fragment.imageHash].every(hash=>typeof hash==='string'&&/^[a-f\d]{64}$/iu.test(hash))
             &&typeof source.fragment.unitId==='string'&&typeof source.fragment.targetId==='string') as LetterSourceRef[]:[];
-        return {content:value.response,...(typeof value.details==='string'&&value.details?{details:value.details}:{}),
+        const xlsxSources=savedConsultantXlsxSources(value);
+        return {content:value.response,...(xlsxSources.length?{xlsxSources}:{}),...(typeof value.details==='string'&&value.details?{details:value.details}:{}),
             ...(boqRows.length?{boqRows}:{}),...(estimateSources.length?{estimateSources}:{})};
     }
     if(!Array.isArray(value.sourceIds))return {content:value.response};

@@ -7,6 +7,7 @@ import {BusinessAiError,record,type AiExecutionContext,type AiJobHandler,type Js
 import {getAiJobStore} from '../jobs.server';
 import {consultantDisplay} from '@/utils/consultant-result';
 import {renderVerifiedEstimate} from '@/server/documents/verified-estimate-source.server';
+import {consultantXlsxResult} from '@/utils/consultant-xlsx-result.server';
 import {asksForPricingAuthority} from '@/utils/writing-context-query';
 type HistoryMessage={role:'user'|'assistant';content:string};
 async function loadHistory(execution:AiExecutionContext):Promise<HistoryMessage[]>{
@@ -28,6 +29,10 @@ export function createConsultantHandler({load=(execution,question,previousQuesti
         const sources=context.sources.filter(source=>source.basis==='DOCUMENT'&&source.status==='VERIFIED'&&source.quote);
         const estimate=context.estimates?.[0];
         const asksForAuthority=asksForPricingAuthority(question);
+        const asksToCompareWorkbooks=/(?:xlsx|excel|אקסל|טבל(?:ה|אות)|spreadsheet|таблиц)/iu.test(question)
+            && /(?:השוו|השווא|פער|הבדל|שונ(?:ה|ים|ות)|compare|difference|сравн|расхожд)/iu.test(question);
+        const xlsx = !asksForAuthority || asksToCompareWorkbooks ? consultantXlsxResult(context, estimate) : undefined;
+        if (xlsx) return {result:{success:true,question,...xlsx,displayVersion:'consultant-v2',answeredAt:new Date().toISOString()} as unknown as JsonObject,effects:[]};
         if(estimate&&!asksForAuthority){
             const verifiedSources=sources.filter(source=>source.fragment);
             const response=[renderVerifiedEstimate(estimate),

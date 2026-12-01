@@ -6,8 +6,9 @@ const {loadProjectWritingContext}=await import('../src/utils/project-writing-con
 const {createConsultantHandler}=await import('../src/server/ai/handlers/consultant.ts');
 const owner='10000000-0000-4000-8000-000000000001',project='30000000-0000-4000-8000-000000000003';
 const doc=(id,text,title='פרוטוקול.txt')=>({id,project_id:project,title,extracted_text:text,ocr_status:'COMPLETED',deleted_at:null});
-function clientFor(documents, documentColumns){
- return {from(table){let start=0,end=Infinity,single=false;const filters=[];
+function clientFor(documents, documentColumns, originals=new Map()){
+ return {storage:{from(){return {download:async file=>({data:originals.has(file)?new Blob([originals.get(file)]):null,error:null})};}},
+ from(table){let start=0,end=Infinity,single=false;const filters=[];
   let unavailableColumn;
   const q={select(columns){if(table==='documents'&&documentColumns)unavailableColumn=columns.split(',').find(column=>!documentColumns.has(column));return q;},eq(k,v){filters.push([k,v]);return q;},is(k,v){filters.push([k,v]);return q;},order(){return q;},range(a,b){start=a;end=b;return q;},maybeSingle(){single=true;return q;},
    then(yes,no){if(unavailableColumn)return Promise.resolve({data:null,error:{code:'42703',message:'Unknown document column '+unavailableColumn}}).then(yes,no);
@@ -15,7 +16,7 @@ function clientFor(documents, documentColumns){
   return q;}};
 }
 test('consultant and ordinary letters can load a project with the migrated documents schema',async()=>{
- const columns=new Set('id,project_id,title,category,extracted_text,extracted_text_hash,parsed_json,ocr_status,storage_path,file_url,content_hash,created_at,deleted_at'.split(','));
+ const columns=new Set('id,project_id,title,category,extracted_text,extracted_text_hash,parsed_json,ocr_status,storage_bucket,storage_path,file_url,content_hash,created_at,deleted_at'.split(','));
  const quote='מת״מ מאושר עקרונית בכפוף לנספח חתום.';
  const client=clientFor([doc('instruction',quote)],columns);
  for(const includeTopicHistory of [true,false]){
@@ -265,4 +266,57 @@ test('related annexes can expose a matching embedded image without promoting par
  assert.deepEqual(context.sharedEmbeddedImages?.flatMap(group=>group.map(item=>item.title)).sort(),['earlier.docx','revised.docx']);
  assert.deepEqual(context.sources,[]);
  assert.ok(context.unverified.some(item=>item.documentId==='revised'));
+});
+
+test('consultant compares exact XLSX rows while a workbook issue remains open', async t=>{
+ const previousKey=process.env.SUPABASE_SERVICE_ROLE_KEY;
+ process.env.SUPABASE_SERVICE_ROLE_KEY='local-xlsx-reading-test';
+ t.after(()=>{if(previousKey===undefined)delete process.env.SUPABASE_SERVICE_ROLE_KEY;else process.env.SUPABASE_SERVICE_ROLE_KEY=previousKey;});
+ const {assembleDocumentReading,createReadingPatch}=await import('../src/utils/document-reading-history.ts');
+ const id1='10000000-0000-4000-8000-000000000041',id2='10000000-0000-4000-8000-000000000042';
+ const workbook=(id,title,amount)=>{
+  const text='מצב הבדיקה נשמר לקובץ זה.',hash=digest(id);
+  const row=(n,cells)=>({sheet:'שינויים ודוחות',row:n,cells:Object.entries(cells).map(([column,[kind,value]])=>({address:column+n,kind,value}))});
+  const rows=[
+   row(8,{A:['text',"מס'"],B:['text','תיאור העבודה'],C:['text','סה״כ קבלן'],D:['text',id===id1?'מחיר לפי בדיקת מנהל הפרויקט':'סה״כ פיקוח']}),
+   row(21,{A:['number','43'],B:['text','פירוק מעקה קיים בכביש 74'],C:['number','6000'],D:['number',amount]})
+  ];
+  const saved={...doc(id,text,title),storage_path:project+'/'+title,content_hash:hash,extracted_text_hash:digest(text),ocr_status:'REQUIRES_REVIEW'};
+  const manifest={sourceHash:hash,manifestHash:digest(title),format:'XLSX',nativeText:text,nativeVerification:{version:'xlsx-source-v2',complete:false,rows},
+   units:[],issues:['Image requires review'],assembly:[{kind:'native',text}]};
+  const reading=assembleDocumentReading(manifest,[],{projectId:project,ownerId:owner,documentId:id,sourceHash:hash});
+  reading.verification.createdBy={jobId:'10000000-0000-4000-8000-000000000005',rulesVersion:'visual-reading-rules-v2',profileRevision:1};
+  return {...saved,...createReadingPatch(saved,reading)};
+ };
+ const first=workbook(id1,'יומן בדיקה.xlsx','6000');
+ const second=workbook(id2,'יומן מעקב.xlsx','6002.25');
+ const third=workbook('10000000-0000-4000-8000-000000000043','מקור שהוחלף.xlsx','9999');
+ third.content_hash=digest('different original');
+ const fourth=workbook('10000000-0000-4000-8000-000000000044','מקור ישן.xlsx','9998');
+ delete fourth.parsed_json.source_reading.xlsx;
+ const question='מה ההבדל בין הטבלאות בדרישה מספר 43 לפירוק מעקה בכביש 74, והאם ידוע בסיס המע״מ?';
+ const changedWorkbook=workbook('10000000-0000-4000-8000-000000000046','קובץ ששונה במחסן.xlsx','9997');
+ const alteredId='10000000-0000-4000-8000-000000000047', altered=workbook(alteredId,'מעקב ששונה.xlsx','9996');
+ const proof=altered.parsed_json.source_reading.xlsx;
+ proof.rows[1].cells[3].value='10000';
+ proof.rowsHash=digest(JSON.stringify(proof.rows.map(row=>[row.sheet,row.row,row.cells.map(cell=>[cell.address,cell.value,cell.kind,cell.formula??null])])));
+ const originals=new Map([[first.storage_path,id1],[second.storage_path,id2],[changedWorkbook.storage_path,'Changed bytes'],[altered.storage_path,alteredId]]);
+ const client=clientFor([first,second,third,fourth,changedWorkbook,altered],undefined,originals);
+ const load=()=>loadProjectWritingContext(client,project,owner,question,'',{includeTopicHistory:true});
+ const regular=await loadProjectWritingContext(client,project,owner,'מה נדרש לבצע בפירוק מעקה בכביש 74?','',{includeTopicHistory:true});
+ assert.equal(regular.xlsxAmounts,undefined);
+ const context=await load();
+ assert.deepEqual(context.xlsxAmounts.observations.map(({documentId,row,headerRow})=>[documentId,row,headerRow]),[[id1,21,8],[id2,21,8]]);
+ assert.equal(context.xlsxAmounts.supervisorDifference.amount,'2.25');
+ assert.ok(context.unverified.some(source=>source.documentId===id1));
+ assert.ok(context.unverified.some(source=>source.documentId===id2));
+ assert.ok(context.unverified.some(source=>source.documentId===changedWorkbook.id&&source.reason.includes('גרסת קובץ המקור לא אומתה')));
+ const handler=createConsultantHandler({load,history:async()=>[]});
+ const {result}=await handler.execute({question},{projectId:project,generate:async()=>{throw Error('Structured workbook comparison must not guess using a model');}});
+ assert.match(result.response,/6,002\.25/u);
+ assert.match(result.response,/2\.25/u);
+ assert.match(result.response,/מע״מ.*לא/u);
+ assert.deepEqual(result.xlsxSources.map(({documentId,row,headerRow})=>[documentId,row,headerRow]),[[id1,21,8],[id2,21,8]]);
+ assert.equal(first.ocr_status,'REQUIRES_REVIEW');
+ assert.equal(second.ocr_status,'REQUIRES_REVIEW');
 });

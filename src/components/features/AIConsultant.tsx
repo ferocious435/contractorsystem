@@ -11,7 +11,7 @@ import {savedConversation,latestSavedConversation} from './consultant/savedConve
 import type {ConsultantBoqRow} from '@/utils/consultant-boq';
 import {readBoqComparisons,type ConversationBoqComparisons} from './consultant/boqSources';
 
-export interface Message {role: 'user' | 'assistant'; content: string; timestamp: Date;details?:string;jobId?:string;boqRows?:ConsultantBoqRow[];estimateSources?:import('@/utils/letter-draft-types').LetterSourceRef[];}
+export interface Message {role: 'user' | 'assistant'; content: string; timestamp: Date;details?:string;jobId?:string;boqRows?:ConsultantBoqRow[];estimateSources?:import('@/utils/letter-draft-types').LetterSourceRef[];xlsxSources?:import('@/utils/consultant-xlsx-sources').ConsultantXlsxSource[];}
 export default function AIConsultant({projectId}: {projectId: string}) {
     const [jobs,setJobs]=useState<JobDto[]>([]),[input,setInput]=useState(''),[conversationId,setConversationId]=useState<string|null>(null);
     const [isLoading,setIsLoading]=useState(false),[restoring,setRestoring]=useState(true),[job,setJob]=useState<JobDto|null>(null);

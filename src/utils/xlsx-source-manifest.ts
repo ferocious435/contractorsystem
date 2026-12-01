@@ -14,6 +14,6 @@ export async function buildXlsxSourceManifest(file:Buffer):Promise<SourceManifes
         units.push(...rendered.units);issues.push(...rendered.issues.map(issue=>image.locations[0].anchor+':'+issue));
     }
     return sealImageManifest({sourceHash:digest(file),format:'XLSX',nativeText:source.nativeText,
-        nativeVerification:{version:'xlsx-source-v1',complete:issues.length===0,imageLocations:source.images.reduce((sum,image)=>sum+image.locations.length,0)},
+        nativeVerification:{version:'xlsx-source-v2',complete:issues.length===0,imageLocations:source.images.reduce((sum,image)=>sum+image.locations.length,0),rows:source.nativeRows},
         units,issues,assembly:[{kind:'native',text:source.nativeText},...units.map(unit=>({kind:'unit' as const,unitId:unit.id}))]});
 }

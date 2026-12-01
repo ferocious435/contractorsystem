@@ -1,6 +1,8 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url),{zipSync,strToU8}=createRequire(require.resolve('officeparser'))('fflate');
 const {prepareDocumentAnalysisInput}=await import('../src/utils/document-text-extraction.ts');
+const {extractXlsxSource}=await import('../src/utils/xlsx-source-extraction.ts');
+const {buildXlsxSourceManifest}=await import('../src/utils/xlsx-source-manifest.ts');
 const ns='http://schemas.openxmlformats.org/spreadsheetml/2006/main',rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const escaped=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
 const row=(n,cells)=>'<row r="'+n+'">'+cells.map(([ref,value])=>'<c r="'+ref+'" t="inlineStr"><is><t xml:space="preserve">'+escaped(value)+'</t></is></c>').join('')+'</row>';
@@ -38,4 +40,77 @@ test('a spreadsheet with a column outside the file-format bounds stays unverifie
 test('spreadsheet drawings are not certified by a text-only cell export',async()=>{
  const result=await prepareDocumentAnalysisInput(workbook([{name:'Cells and drawing',rows:[row(1,[['A1','See the attached diagram']])]}],{'xl/drawings/drawing1.xml':'<drawing xmlns="urn:synthetic">Unread drawing</drawing>'}),'synthetic.xlsx');
  assert.equal(result.requiresReview,true);assert.ok(result.extractedText.includes('See the attached diagram'));
+});
+
+const rels=entries=>'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'+entries.map(([id,type,target,external])=>
+ `<Relationship Id="${id}" Type="${rel}/${type}" Target="${target}"${external?' TargetMode="External"':''}/>`).join('')+'</Relationships>';
+const sheetXml=(rows,tail='')=>`<worksheet xmlns="${ns}" xmlns:r="${rel}"><sheetData>${rows.join('')}</sheetData>${tail}</worksheet>`;
+
+test('row evidence preserves XML coordinates, cell types and saved formula caches',async()=>{
+ const bytes=workbook([{name:'Quantities',rows:[]}],{
+  'xl/_rels/workbook.xml.rels':rels([['rId1','worksheet','worksheets/sheet1.xml'],['strings','sharedStrings','sharedStrings.xml']]),
+  'xl/sharedStrings.xml':`<sst xmlns="${ns}"><si><r><t xml:space="preserve">Gate </t></r><r><t>type &amp; notes</t></r></si></sst>`,
+  'xl/worksheets/sheet1.xml':sheetXml([
+   '<row r="6"><c r="A6" t="s"><v>0</v></c><c r="B6" s="0"/><c r="C6"><v>2</v></c><c r="D6" t="b"><v>1</v></c><c r="E6"><f t="shared" si="3" ref="E6:E9">+$C6*$C$6</f><v>4</v></c></row>',
+   '<row r="9"><c r="C9"><v>5.2500</v></c><c r="E9"><f t="shared" si="3"/><v>10.5</v></c></row>',
+  ]),
+ });
+ const result=await buildXlsxSourceManifest(bytes);
+ assert.equal(result.nativeVerification.version,'xlsx-source-v2');
+ assert.deepEqual(result.nativeVerification.rows,[
+  {sheet:'Quantities',row:6,cells:[
+   {address:'A6',value:'Gate type & notes',kind:'text'},
+   {address:'C6',value:'2',kind:'number'},
+   {address:'D6',value:'1',kind:'boolean'},
+   {address:'E6',value:'4',kind:'number',formula:'=+$C6*$C$6'},
+  ]},
+  {sheet:'Quantities',row:9,cells:[
+   {address:'C9',value:'5.2500',kind:'number'},
+   {address:'E9',value:'10.5',kind:'number',formula:'=+$C9*$C$6'},
+  ]},
+ ]);
+});
+
+test('row evidence excludes error cells and unusable formula caches',async()=>{
+ const bytes=workbook([{name:'Quantities',rows:[]}],{
+  'xl/worksheets/sheet1.xml':sheetXml([
+   row(1,[['A1','Verified row']]),
+   '<row r="2"><c r="A2"><f>2+3</f></c></row>',
+   '<row r="3"><c r="A3" t="e"><f>1/0</f><v>#DIV/0!</v></c></row>',
+   '<row r="4"><c r="A4"><f>[1]Sheet1!A1+3</f><v>5</v></c></row>',
+   '<row r="5"><c r="A5"><f t="shared" si="7"/><v>5</v></c></row>',
+   '<row r="6"><c r="A6"><f t="array" ref="A6:A7">5</f><v>5</v></c></row>',
+   '<row r="7"><c r="A7"><v>5</v></c></row>',
+  ]),
+ });
+ const result=await extractXlsxSource(bytes);
+ assert.deepEqual(result.nativeRows,[{sheet:'Quantities',row:1,cells:[{address:'A1',value:'Verified row',kind:'text'}]}]);
+});
+
+test('unrelated comments, image parts and hyperlinks leave other rows available',async()=>{
+ const bytes=workbook([{name:'Prices',rows:[]}],{
+  'xl/worksheets/sheet1.xml':sheetXml([
+   row(1,[['A1','Annotated']]),row(2,[['A2','Linked']]),row(3,[['A3','Verified price']]),
+  ],'<hyperlinks><hyperlink ref="A2:B2" r:id="link"/></hyperlinks><legacyDrawing r:id="vml"/>'),
+  'xl/worksheets/_rels/sheet1.xml.rels':rels([['notes','comments','../comments1.xml'],['link','hyperlink','https://example.invalid',true]]),
+  'xl/comments1.xml':`<comments xmlns="${ns}"><authors><author>A</author></authors><commentList><comment ref="C1" authorId="0"><text><t>Unverified note</t></text></comment></commentList></comments>`,
+  'xl/media/unbound.png':Buffer.from('Unverified image'),
+ });
+ const result=await buildXlsxSourceManifest(bytes);
+ assert.equal(result.nativeVerification.complete,false);
+ assert.deepEqual(result.nativeVerification.rows,[{sheet:'Prices',row:3,cells:[{address:'A3',value:'Verified price',kind:'text'}]}]);
+});
+
+test('ambiguous cell placement does not produce evidence for its worksheet',async()=>{
+ const bytes=workbook([{name:'Ambiguous',rows:[row(1,[['A1','first'],['A1','duplicate']]),row(2,[['A3','wrong row']])]},{name:'Clear',rows:[row(3,[['A3','verified']])]}]);
+ const result=await extractXlsxSource(bytes);
+ assert.deepEqual(result.nativeRows,[{sheet:'Clear',row:3,cells:[{address:'A3',value:'verified',kind:'text'}]}]);
+});
+
+test('a worksheet belongs to row evidence only through the package workbook relationship',async()=>{
+ const bytes=workbook([{name:'Unbound worksheet',rows:[row(1,[['A1','Value from an orphaned workbook']])]}],{
+  '_rels/.rels':rels([['rId1','officeDocument','xl/alternateWorkbook.xml']]),
+ });
+ const result=await extractXlsxSource(bytes);
+ assert.deepEqual(result.nativeRows,[]);
 });

@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import {assessDocumentSourceReadiness,hasDocumentBodyText,type DocumentSourceInput} from './document-source-readiness';
 import {VISUAL_READING_VERSION,VISUAL_READING_RULES,validReadingHash,type SourceManifest,type VerifiedUnit,type ReadingAssembly,
     type VisualDescription,type VisualReadingVerification,type OwnedSourceDocument,type DocumentReadingPatch,type ReadingTextVersion,type EffectiveDocumentReading,type ReadingScope} from './visual-source-reading';
+import {savedXlsxReading,sealXlsxReading} from './xlsx-reading-evidence.server';
 import type {MsgReadingPart} from './msg-source-types';
 import {verifiedReadingUnit,retainedReadingUnit} from '@/server/ai/visual-reading-cache.server';
 
@@ -80,8 +81,9 @@ export function assembleDocumentReading(manifest:SourceManifest,units:VerifiedUn
     }).join('');
     if(msg)for(const part of [...msg.parts].reverse())part.status=part.nativeComplete&&part.issues.length===0&&part.unitIds.every(id=>expectedUnits.some(u=>u.id===id&&u.status==='READ'))&&msg.parts.filter(p=>p.parentId===part.id).every(p=>p.status==='READ')?'READ':'REQUIRES_REVIEW';
     const textHash=hash(text);
+    const xlsx=manifest.format==='XLSX'?sealXlsxReading(manifest.nativeVerification,scope):undefined;
     const verification:VisualReadingVerification={version:VISUAL_READING_VERSION,sourceHash:manifest.sourceHash,currentTextHash:textHash,manifestHash:manifest.manifestHash,
-        format:manifest.format,nativeComplete:manifest.issues.length===0,expectedUnits,issues,complete:issues.length===0,...(msg?{msg}:{}),
+        format:manifest.format,nativeComplete:manifest.issues.length===0,expectedUnits,issues,complete:issues.length===0,...(msg?{msg}:{}),...(xlsx?{xlsx}:{}),
         // The live handler replaces these deliberately invalid placeholders with the actual job provenance.
         createdBy:{jobId:'',rulesVersion:VISUAL_READING_RULES,profileRevision:0}};
     return {text,textHash,verification,units,visualDescriptions};
@@ -204,6 +206,11 @@ export function getCurrentDocumentReading(saved:OwnedSourceDocument):EffectiveDo
 export function projectDocumentForCatalog(saved:OwnedSourceDocument):OwnedSourceDocument {
     const parsed={...json(saved)};
     for(const key of ['source_reading_history','source_reading_units','source_reading_attempt_units','raw_response','raw_model_response','source_reading_raw'])delete parsed[key];
+    if(object(parsed.source_reading)&&parsed.source_reading.xlsx){
+        const reading={...parsed.source_reading};
+        delete reading.xlsx;
+        parsed.source_reading={...reading,xlsxRowsAvailable:Boolean(savedXlsxReading(saved))};
+    }
     parsed.source_reading_versions=readingVersions(saved).map(({sourceHash,textHash})=>({sourceHash,textHash}));
     return {...saved,parsed_json:parsed};
 }
