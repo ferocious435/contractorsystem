@@ -123,7 +123,8 @@ async function checkDependencies(home, receipt, lockFile) {
 }
 
 function cleanBuildEnvironment(homeConfig, dist) {
-  const env = { ...process.env, ...homeConfig, CONTRACTOR_NEXT_DIST_DIR: dist, NEXT_TELEMETRY_DISABLED: '1' };
+  const env = { ...process.env, ...homeConfig, CONTRACTOR_NEXT_DIST_DIR: dist,
+    CONTRACTOR_SINGLE_USE_BUILD: '1', NEXT_TELEMETRY_DISABLED: '1' };
   for (const key of Object.keys(env)) {
     if (/^(?:NODE_OPTIONS|NODE_PATH|CONTRACTOR_MAINTENANCE_LEASE)$/i.test(key)) delete env[key];
   }

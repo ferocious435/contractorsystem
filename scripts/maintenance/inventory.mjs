@@ -579,6 +579,42 @@ export async function readInventory({ home, repoRoots = [], pinnedTarget = null,
     }
   }
 
+  // Test installations keep their own lifecycle records. Discover the nested
+  // outputs from the worktree layout so even another installation can report
+  // them. Only the existing provenance rules can make one eligible to remove.
+  const plainChildren = async (parents, include) => {
+    const checks = await statuses(parents.map(item => item.path));
+    const rows = await Promise.all(parents.map(async (parent, index) => {
+      if (checks[index] === 'missing') return [];
+      try {
+        if (checks[index] !== 'plain') throw refusal('Unverified build discovery root');
+        const children = await fs.readdir(parent.path, { withFileTypes: true });
+        return children.filter(entry => entry.isDirectory() && include(entry.name))
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map(entry => ({ tree: parent.tree, path: path.join(parent.path, entry.name) }));
+      } catch {
+        return null;
+      }
+    }));
+    return rows.flatMap((row, index) => {
+      if (row) return row;
+      uncertain(parents[index].path, 'test-build-discovery-unavailable');
+      return [];
+    });
+  };
+  const stageRoots = registered.filter((_, index) => worktreeChecks[index] === 'plain')
+    .map(tree => ({ tree, path: path.join(tree.path, '.superpowers') }));
+  const stages = await plainChildren(stageRoots, name => /^[a-z0-9][a-z0-9_-]{0,89}$/i.test(name));
+  const sources = await plainChildren(stages, name => /^[a-z0-9][a-z0-9_-]{0,119}$/i.test(name) &&
+    !/^(?:install|node_modules|graphify-out)$/i.test(name));
+  for (const { tree, path: file } of await plainChildren(sources, isBuildName)) {
+    const id = 'build:' + pathKey(file);
+    if (!items.has(id)) {
+      add(id, 'build', file, { worktree: tree.path, commit: tree.commit,
+        root: path.dirname(file), historicalSnapshot: true });
+    }
+  }
+
   let live = [];
   let processesKnown = true;
   try {

@@ -1040,3 +1040,49 @@ windowsTest('legacy-shaped helper reaches buildMain and leaves output untouched 
   });
   assert.deepEqual((await fs.readdir(f.outputRoot)).sort(), ['1-tsc.json', 'fixture-build-adapter.mjs']);
 });
+
+windowsTest('inventory reports isolated and preview builds even when this installation has no task for them', async t => {
+  const f = await fixture(t);
+  const stage = path.join(f.repo, '.superpowers', 'test_release');
+  const isolatedHome = path.join(stage, 'install');
+  const output = path.join(stage, 'build-123-isolated', '.next-isolated');
+  const preview = path.join(stage, 'preview-7ya_zo', '.next-preview');
+  const lookalike = path.join(isolatedHome, 'store', 'nested', '.next-unrelated');
+  for (const target of [output, preview, lookalike]) await fs.mkdir(target, { recursive: true });
+  await withMaintenanceLock(isolatedHome, 'test installation', lease => updateTask(isolatedHome, lease, {
+    ...f.task, id: 'isolated-task', build: output,
+  }));
+
+  const plan = await prepareStoragePlan({ home: f.home, repoRoots: [f.repo] });
+  assert.ok(plan.protected.some(item => item.path === output && item.kind === 'build'), 'isolated test build is counted');
+  assert.ok(plan.protected.some(item => item.path === preview && item.kind === 'build'), 'preview build is counted');
+  assert.ok(!plan.protected.some(item => item.path === lookalike), 'test install contents are outside the build discovery scope');
+  assert.ok(!plan.actions.some(item => item.path === output || item.path === preview), 'discovery alone grants no deletion');
+});
+
+windowsTest('a single-use build requests in-memory webpack caching and ordinary configurations keep their defaults', async t => {
+  const f = await fixture(t);
+  await write(path.join(f.deps, 'next', 'dist', 'bin', 'next'), [
+    "const fs = require('node:fs');",
+    "if (process.env.CONTRACTOR_SINGLE_USE_BUILD !== '1') process.exit(3);",
+    "fs.writeFileSync(process.env.CONTRACTOR_NEXT_DIST_DIR + '/BUILD_ID', 'no-persistent-cache');",
+  ].join('\n'));
+  const { runBuild } = await import('./local-system-build.mjs');
+  const result = await runBuild({ ...f, taskId: f.task.id, dist: '.next-single-use', getFreeBytes: async () => 40 * gib });
+  assert.equal(result.passed, true);
+  const configUrl = new URL('../next.config.ts', import.meta.url).href;
+  const getConfig = (value, dev) => {
+    const env = { ...process.env };
+    if (value) env.CONTRACTOR_SINGLE_USE_BUILD = value;
+    else delete env.CONTRACTOR_SINGLE_USE_BUILD;
+    const program = `const { default: config } = await import(${JSON.stringify(configUrl)});
+      const base = { cache: { type: 'filesystem' } };
+      process.stdout.write(JSON.stringify((config.webpack?.(base, { dev: ${dev} }) ?? base).cache));`;
+    return JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', program], {
+      encoding: 'utf8', windowsHide: true, env,
+    }));
+  };
+  assert.deepEqual(getConfig('1', false), { type: 'memory' });
+  assert.deepEqual(getConfig('1', true), { type: 'filesystem' });
+  assert.deepEqual(getConfig('', false), { type: 'filesystem' });
+});
