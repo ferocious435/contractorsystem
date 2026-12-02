@@ -39,6 +39,22 @@ test('a pricing inquiry retains requested contract clauses on adjacent pages bef
  assert.deepEqual(context.sources.slice(0,2).map(source=>[source.quote,source.pageLabel]),[[clauses[0],'1'],[clauses[1],'2']]);
  assert.deepEqual(context.pricingClauseSourceIds,context.sources.slice(0,2).map(source=>source.sourceId));
 });
+test('a singular Hebrew clause reference retrieves the listed project provisions before nearby excerpts',async()=>{
+ const clauses=[
+  '28.3\tהמזמין רשאי להטיל על הקבלן לבצע עבודות נוספות.',
+  '28.7\tעבודה חריגה תבוצע לאחר אישור מראש של המחיר והכמות.',
+  '28.8\tחריג שיבוצע ללא אישור המזמין מראש לא ישולם בדיעבד.'
+ ];
+ const agreement={...doc('project-agreement',
+  '27.1\tמידע כללי על העבודה.\n-- 1 of 3 --\n'+clauses.join('\n')+'\n-- 2 of 3 --\n29.1\tנושא אחר.\n-- 3 of 3 --',
+  'הסכם הפרויקט.pdf'),category:'CONTRACT',
+  parsed_json:{source_reading:{version:'page-coverage-v1',complete:true,totalPages:3,readPages:[1,2,3],unreadablePages:[]}}};
+ const question='לפי הסכם הפרויקט.pdf, הבא את ההוראות על אישור תמחור חריג לפי סעיף 28.3, 28.7, 28.8 בעמוד 2. מה ההבדל מול פקודת שינויים בכתב בסעיף 48?';
+ const context=await loadProjectWritingContext(clientFor([agreement]),project,owner,question,'',{includeTopicHistory:true});
+ const selected=context.sources.filter(source=>context.pricingClauseSourceIds?.includes(source.sourceId));
+ assert.deepEqual(selected.map(source=>[source.documentId,source.pageLabel,source.quote]),
+  clauses.map(quote=>['project-agreement','2',quote]));
+});
 test('a consultant finds English plan labels by exact section numbers along with the related letter and minutes',async()=>{
  const plan=(id,text)=>({...doc(id,text,id+'.pdf'),parsed_json:{source_reading:{version:'page-coverage-v1',complete:true,totalPages:1,readPages:[1],unreadablePages:[]}}});
  const matchingPlan='STORM DRAIN POC near sections 2541 and 2542';

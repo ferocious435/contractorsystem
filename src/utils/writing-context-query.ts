@@ -14,14 +14,14 @@ export function asksForPriceAnalysisDraft(question: string): boolean {
 }
 
 export function asksForPricingAuthority(question:string):boolean {
-    const contract = /(?:החוזה|לפי\s+ה?חוזה|בהסכם|ההסכם|\bcontracts?\b|(?<!\p{L})договор(?:а|у|е|ом|ы|ов)?(?!\p{L}))|(?:סעיפ(?:ים|י)?|§+|clause|пункт\p{L}*)\s*\.?\s*\d{1,3}\.\d{1,3}(?![\d.])/iu;
+    const contract = /(?:החוזה|לפי\s+ה?חוזה|בהסכם|ההסכם|\bcontracts?\b|(?<!\p{L})договор(?:а|у|е|ом|ы|ов)?(?!\p{L}))|(?:סעי(?:ף|פים|פי)|§+|clause|пункт\p{L}*)\s*\.?\s*\d{1,3}\.\d{1,3}(?![\d.])/iu;
     const pricing = /(?:מחיר|תערי[ףפ]|תמחור|רווח\s+קבלני|הנחה|price|rate|markup|profit|цен[ауые]|ставк|расценк|надбавк|наценк|прибыл|скидк|%)/iu;
     if (contract.test(question) && pricing.test(question)) return true;
     return /תנאי\s+(?:ה?תשלום|ה?חוזה)|(?:אישור|הוראה)\s+(?:סופי|כתוב[ה]?)|פרק\s+\d|תחולת\s+(?:ה?מחיר(?:ים|ון)?|ה?תערי[ףפ]ים?|ה?תעריף)|(?:איזה|בחירת)\s+מחירון|payment\s+terms|contract\s+conditions|(?:rate|price)\s+applicability|условия\s+(?:оплаты|договора)|применимост[ьи]\s+расцен/u.test(question.toLowerCase());
 }
 
 export function requestedPricingClauses(question: string): string[] {
-    const lists = question.matchAll(/(?:סעיפ(?:ים|י)?|§+|\bclauses?\b|пункт\p{L}*)\s*\.?\s*(\d{1,3}(?:\.\d{1,3}){1,3}(?:(?:\s*[,/&]\s*|\s+(?:ו[-־]?|and\s+|и\s+))\d{1,3}(?:\.\d{1,3}){1,3})*)/giu);
+    const lists = question.matchAll(/(?:סעי(?:ף|פים|פי)|§+|\bclauses?\b|пункт\p{L}*)\s*\.?\s*(\d{1,3}(?:\.\d{1,3}){1,3}(?:(?:\s*[,/&]\s*|\s+(?:ו[-־]?|and\s+|и\s+))\d{1,3}(?:\.\d{1,3}){1,3})*)/giu);
     return Array.from(new Set([...lists].flatMap(list => list[1].match(/\d+(?:\.\d+)+/gu) ?? []))).slice(0, 8);
 }
 
