@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import path from 'node:path';
 import type {OfficeParserAST,OfficeContentNode,CellMetadata} from 'officeparser';
 import type {ReadingLocation} from './visual-source-reading';
-import type {XlsxNativeRow} from './xlsx-row-evidence';
+import {scalarProductReferences,type XlsxNativeRow} from './xlsx-row-evidence';
 
 type PackageFile={path:string;content:Buffer};
 type Relationship={type:string;target:string;external:boolean};
@@ -120,10 +120,15 @@ function readNativeCell(cell:Element,position:CellPosition,strings:(index:number
     if(!parts.length&&type==='n')return undefined; // Styled blanks carry no value.
     const formula=parts.find(element=>element.localName==='f');
     const expression=formula?readFormula(formula,position,shared):undefined;
-    if(formula&&!expression)return null;
     const valueElement=parts.find(element=>element.localName==='v'),inline=parts.find(element=>element.localName==='is');
     const raw=valueElement?plainText(valueElement):null;
     const address=cell.getAttribute('r')!;
+    if(formula&&type==='n'&&!inline&&(!valueElement||raw==='')&&children(formula).length===0
+        &&Array.from(formula.attributes).every(attribute=>attribute.name==='t'&&attribute.value==='normal')){
+        const text=plainText(formula),value=text===null?'':'='+text;
+        if(scalarProductReferences(value))return {address,value,kind:'formula'};
+    }
+    if(formula&&!expression)return null;
     if(type==='inlineStr'&&!formula&&!valueElement&&inline){
         const value=spreadsheetString(inline);
         return value===null?null:{address,value,kind:'text'};
@@ -186,7 +191,11 @@ function extractNativeRows(doc:Document,sheet:string,strings:(index:number)=>str
                 cells.push(value);
             }
         }
-        if(verified&&cells.length)append({sheet,row:rowNumber,cells});
+        if(!verified||!cells.length)continue;
+        const numericInputs=new Set(cells.filter(cell=>cell.kind==='number'&&!cell.formula).map(cell=>cell.address));
+        // Keep uncached products only when every operand is a literal within this same physical row.
+        if(cells.some(cell=>cell.kind==='formula'&&!scalarProductReferences(cell.value)?.every(ref=>numericInputs.has(ref))))continue;
+        append({sheet,row:rowNumber,cells});
     }
 }
 

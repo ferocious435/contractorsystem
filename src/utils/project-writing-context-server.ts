@@ -12,6 +12,7 @@ import {anchorSourceRange} from './radar-evidence-assessment';
 import {downloadDocumentBuffer} from './document-storage';
 import {verifyDocumentSourceHash} from './document-source-hash.server';
 import {savedXlsxReading} from './xlsx-reading-evidence.server';
+import {selectXlsxBoqLine,type XlsxBoqLine} from './consultant-xlsx-boq';
 import {selectConsultantXlsxAmounts} from './consultant-xlsx-amounts';
 import type {ConsultantXlsxSource} from './consultant-xlsx-sources';
 import {selectConsultantBoqRows,type ConsultantBoqDocument,type ConsultantBoqRow} from './consultant-boq';
@@ -37,6 +38,7 @@ export interface ProjectWritingContext {
     pricingClauseSourceIds?:string[];
     xlsxAmounts?:ReturnType<typeof selectConsultantXlsxAmounts>;
     xlsxSources?:ConsultantXlsxSource[];
+    xlsxBoq?:{line:XlsxBoqLine; source:ProjectWritingContext['sources'][number]; reading:ConsultantXlsxSource};
     visualContext?:Array<{documentId:string;title:string|null;textHash:string;description:string;location:ReadingLocation}>;
     sharedEmbeddedImages?:Array<Array<{documentId:string;title:string;anchor:string}>>;
 }
@@ -135,7 +137,7 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
     const unverified: ProjectWritingContext['unverified'] = [];
     const current=new Map(documents.map(document=>[document.id,getCurrentDocumentReading(document)]));
     const estimates=options.includeVerifiedEstimates?await loadVerifiedEstimates(client,documents,{ownerId:userId,projectId},question):[];
-    const xlsxWorkbooks = options.includeTopicHistory && asksForXlsxAmounts(question) ? documents.flatMap(document => {
+    const xlsxWorkbooks = (options.includeTopicHistory || options.includeVerifiedEstimates) && asksForXlsxAmounts(question) ? documents.flatMap(document => {
         const purpose = assessDocumentSourceReadiness(document).documentStatus;
         if (!document.title || !(document.storage_path || document.file_url) || purpose === 'DRAFT' || purpose === 'FRAGMENT'
             || !validReadingHash(document.content_hash)) return [];
@@ -143,11 +145,16 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
         return evidence?.rows.length ? [{documentId: document.id, title: document.title, sourceHash: document.content_hash,
             rowsHash: evidence.rowsHash, rows: evidence.rows}] : [];
     }) : [];
-    const currentXlsxAmounts = xlsxWorkbooks.length ? selectConsultantXlsxAmounts(xlsxWorkbooks, question) : undefined;
+    const currentXlsxAmounts = options.includeTopicHistory && xlsxWorkbooks.length ? selectConsultantXlsxAmounts(xlsxWorkbooks, question) : undefined;
     const xlsxQuestion = currentXlsxAmounts && !currentXlsxAmounts.observations.length && previousQuestion.trim()
         && /(?:מה ההבדל|השוואה|difference|compare|сравни|расхожд)/iu.test(question) ? question + '\n' + previousQuestion : question;
     const initialXlsxAmounts = xlsxQuestion === question ? currentXlsxAmounts : selectConsultantXlsxAmounts(xlsxWorkbooks, xlsxQuestion);
+    const workbookLines = xlsxWorkbooks.flatMap(workbook => {
+        const line = selectXlsxBoqLine(workbook.rows, question, current.get(workbook.documentId)!.text);
+        return line ? [{workbook,line}] : [];
+    });
     const selectedIds = new Set(initialXlsxAmounts?.observations.map(observation => observation.documentId));
+    for (const {workbook} of workbookLines) selectedIds.add(workbook.documentId);
     const matchedXlsxWorkbooks = await Promise.all(xlsxWorkbooks.filter(workbook => selectedIds.has(workbook.documentId)).map(async workbook => {
         const original = documents.find(document => document.id === workbook.documentId)!;
         const bytes = await downloadDocumentBuffer(client,original).catch(() => null);
@@ -156,8 +163,10 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
         return null;
     }));
     const checkedWorkbooks = matchedXlsxWorkbooks.filter(workbook => workbook !== null);
-    const xlsxAmounts = checkedWorkbooks.length === selectedIds.size ? initialXlsxAmounts
+    const xlsxAmounts = !initialXlsxAmounts || checkedWorkbooks.length === selectedIds.size ? initialXlsxAmounts
         : selectConsultantXlsxAmounts(checkedWorkbooks,xlsxQuestion);
+    const checkedLines = workbookLines.filter(({workbook}) => checkedWorkbooks.includes(workbook));
+    const workbookLine = checkedLines.length === 1 ? checkedLines[0] : undefined;
     const readable = documents.filter(document => assessDocumentSourceReadiness(document).canCompare);
     // The latest question chooses its own excerpts. Earlier topics are fallback
     // context for follow-ups; combining them could clip away the current subject.
@@ -220,6 +229,18 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
         sources.push({...source,sourceId:'S'+(sources.length+1)});
         characters+=source.quote?.length??0;
     }
+    let xlsxBoq: ProjectWritingContext['xlsxBoq'];
+    if (workbookLine) {
+        const {workbook,line} = workbookLine;
+        const {documentId,title,sourceHash,rowsHash} = workbook;
+        const sourceId = 'S'+(sources.length+1);
+        const source: ProjectWritingContext['sources'][number] = {sourceId,documentId,title,pageLabel:null,quote:line.quote,
+            basis:'DOCUMENT',status:'VERIFIED',manualNote:null,textHash:current.get(documentId)!.textHash};
+        sources.push(source);
+        characters += line.quote.length;
+        seen.add(JSON.stringify([documentId,line.start,line.end]));
+        xlsxBoq = {line,source,reading:{sourceId,documentId,title,sourceHash,rowsHash,sheet:line.sheet,row:line.row,headerRow:line.headerRow}};
+    }
     for (const {document, anchor} of candidates) {
         const key = JSON.stringify([document.id, anchor.start, anchor.end]);
         const requestedClause = clauseCandidates.some(candidate=>candidate.anchor===anchor);
@@ -271,6 +292,7 @@ export async function loadProjectWritingContext(client: SupabaseClient, projectI
         ...(estimates.length?{estimates}:{}),
         ...(pricingClauseSourceIds.length?{pricingClauseSourceIds}:{}),
         ...(xlsxAmounts?.observations.length?{xlsxAmounts, xlsxSources}:{}),
+        ...(xlsxBoq ? {xlsxBoq} : {}),
         money: {scope: 'PROJECT', baseNet, variations},visualContext,
         ...(options.includeTopicHistory?{boqRows:boqRows.filter(row=>sources.some(source=>source.documentId===row.documentId&&source.quote?.includes(row.quote)))}:{}),
         omittedCount: Math.max(0, documents.length - new Set([...sources.map(source => source.documentId), ...visualContext.map(source=>source.documentId),...unverified.map(source => source.documentId),...xlsxSources?.map(source=>source.documentId) || []]).size)};

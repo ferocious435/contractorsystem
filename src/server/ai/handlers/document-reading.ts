@@ -13,6 +13,7 @@ import {matchesLegacyWordManifestHash} from '@/utils/word-manifest-compatibility
 import {assembleDocumentReading,createReadingPatch,getCurrentDocumentReading,hasSavedVisualReading} from '@/utils/document-reading-history';
 import {preserveStableDocumentText} from '@/utils/stable-document-reading';
 import {isXlsxSource} from '@/utils/xlsx-source-manifest';
+import {XLSX_NATIVE_VERSION} from '@/utils/xlsx-row-evidence';
 import {savedXlsxReading} from '@/utils/xlsx-reading-evidence.server';
 import {makeTextInput} from '@/utils/document-text-extraction';
 import {assessVisualReading,VISUAL_READING_VERSION,VISUAL_READING_RULES,type OwnedSourceDocument,type ReadingAssembly,type VerifiedUnit,type SourceManifest} from '@/utils/visual-source-reading';
@@ -34,7 +35,7 @@ export async function stageDocumentReading({client,document,file,execution}:{cli
     const msgInput=isMsgSource(file,String(document.title||'')),wordInput=/\.docx(?:$|[?#])/iu.test(String(document.title||''));
     let cached=scopeMatches&&record(parsed.source_reading)&&parsed.source_reading.version===VISUAL_READING_VERSION
         &&(!msgInput||parsed.source_reading.format==='MSG')
-        &&(!isXlsxSource(file,String(document.title||''))||Boolean(savedXlsxReading(document)))&&assessVisualReading(parsed.source_reading,{...document,extracted_text_hash:current.textHash}).complete;
+        &&(!isXlsxSource(file,String(document.title||''))||savedXlsxReading(document)?.version===XLSX_NATIVE_VERSION)&&assessVisualReading(parsed.source_reading,{...document,extracted_text_hash:current.textHash}).complete;
     if(cached&&msgInput){
         // Only rich text adds derived evidence to the physical container inventory.
         const enriched=Array.isArray(previousMsg?.inventory)&&previousMsg.inventory.some(part=>record(part)&&part.representation==='RTF');

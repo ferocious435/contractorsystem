@@ -133,6 +133,24 @@ function displayCents(cents: bigint): number | null {
     return BigInt(amount.toFixed(2).replace('.', '')) === cents ? amount : null;
 }
 
+function multiplyQuantity(quantity: NonNullable<ReturnType<typeof decimals>>, rate: bigint) {
+    const numerator = BigInt(quantity.whole + quantity.fractional);
+    if (numerator === BigInt(0) || !Number.isSafeInteger(Number(numerator))) return null;
+    const denominator = BigInt(10) ** BigInt(quantity.fractional.length);
+    return {product: roundDecimal(numerator * rate, denominator), value: Number(numerator) / Number(denominator)};
+}
+
+export function calculateEstimateLineProduct(quantityText: string, unitPriceText: string) {
+    const quantity = decimals(quantityText, 6);
+    const rate = moneyCents(unitPriceText);
+    if (!quantity || rate === null) return null;
+    const multiplication = multiplyQuantity(quantity, rate);
+    const unitPrice = displayCents(rate);
+    const total = multiplication && displayCents(multiplication.product);
+    return multiplication && unitPrice !== null && total !== null
+        ? {quantity: multiplication.value, unitPrice, total} : null;
+}
+
 export function readEstimateItemCode(value: string) {
     const code = value.replace(directionalMarks, '').trim()
         .replace(/(?<=\d)[ \t]*\r?\n[ \t]*(?=\d)/gu, '');
@@ -153,10 +171,9 @@ function readBodyLine(index: number, cells: string[], columns: EstimateColumns, 
     }
 
     // Keep the multiplication and its half-cent rounding in decimal integer arithmetic.
-    const numerator = BigInt(quantity.whole + quantity.fractional);
-    const denominator = BigInt(10) ** BigInt(quantity.fractional.length);
-    if (numerator === BigInt(0) || !Number.isSafeInteger(Number(numerator))) return null;
-    const product = roundDecimal(numerator * rate, denominator);
+    const multiplication = multiplyQuantity(quantity, rate);
+    if (!multiplication) return null;
+    const {product, value: quantityValue} = multiplication;
     let adjustment: EstimateLine['adjustment'];
     if (columns.stages) {
         const stages = columns.stages;
@@ -175,7 +192,7 @@ function readBodyLine(index: number, cells: string[], columns: EstimateColumns, 
     if (unitPrice === null || lineTotal === null) return null;
     return {
         cents: total,
-        line: { index, itemCode, description, unit, quantity: Number(numerator) / Number(denominator), unitPrice, lineTotal,
+        line: { index, itemCode, description, unit, quantity: quantityValue, unitPrice, lineTotal,
             ...(adjustment ? { adjustment } : {}) },
     };
 }

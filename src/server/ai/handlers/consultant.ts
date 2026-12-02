@@ -7,6 +7,7 @@ import {BusinessAiError,record,type AiExecutionContext,type AiJobHandler,type Js
 import {getAiJobStore} from '../jobs.server';
 import {consultantDisplay} from '@/utils/consultant-result';
 import {renderVerifiedEstimate} from '@/server/documents/verified-estimate-source.server';
+import {renderXlsxBoqLine} from '@/utils/consultant-xlsx-boq';
 import {consultantXlsxResult} from '@/utils/consultant-xlsx-result.server';
 import {asksForPriceAnalysisDraft,asksForPricingAuthority} from '@/utils/writing-context-query';
 import {priceAnalysisDraft} from './price-analysis';
@@ -53,7 +54,7 @@ export function createConsultantHandler({load=(execution,question,previousQuesti
             && /(?:השוו|השווא|פער|הבדל|שונ(?:ה|ים|ות)|compare|difference|сравн|расхожд)/iu.test(question);
         const xlsx = !asksForAuthority || asksToCompareWorkbooks ? consultantXlsxResult(context, asksToCompareWorkbooks ? context.estimates?.[0] : estimate) : undefined;
         if (xlsx) return {result:{success:true,question,...xlsx,displayVersion:'consultant-v2',answeredAt:new Date().toISOString()} as unknown as JsonObject,effects:[]};
-        if(estimate&&!asksForAuthority){
+        if(estimate&&!asksForAuthority&&!context.xlsxBoq){
             const verifiedSources=sources.filter(source=>source.fragment);
             const response=[renderVerifiedEstimate(estimate),
                 'הסכום מתאר את הצעת הקבלן. נדרש מקור נפרד לאישור, לתנאי התשלום ולתחולת התעריף.'].join('\n\n');
@@ -75,7 +76,7 @@ export function createConsultantHandler({load=(execution,question,previousQuesti
         const authorityInstruction=asksForAuthority?'\nWhen available, explain the order of price lists established by a cited project contract clause. If numbered clauses are requested, cite and explain each one using the exact clause sources supplied first. The app displays the exact saved excerpts and their rates. Explain which rate belongs to which method in the prose, using words without numeric percentages. Mention only relevant reading gaps for this work and agreement. A percentage in a contractor proposal is a requested margin; distinguish it from a margin established by the contract and explain the conditions of any alternative method and any pricing discretion. Do not apply the alternative to the existing proposal automatically. If reference templates are offered separately, explain whether their incorporation and edition are proved by a project source. Also identify gaps in approval of payment and VAT basis. Keep the price-list order in a separate paragraph.':'';
         const parsed=validateWritingResult(await execution.generate({text:text+visualContext+boqInstruction+authorityInstruction+(estimate?'\nThe application appends the verified estimate and its row sources. Do not restate the table, quantities, unit rates or sum. Focus the prose on the contractual basis and the missing approval or evidence.':'')+'\nPut independent statements in separate paragraphs. Cite the source in the same paragraph or list item whenever you mention a page, including in unknowns and nextActions.',outputSchema:schema}),facts,undefined,{keepVerifiedConsultantText:true,allowCitedPricingPercentages:asksForAuthority}) as unknown as WritingResult;
         const amount=(value:number|null)=>value===null?'לא ידוע':value.toFixed(2)+' ₪',variations=context.money.variations;
-        const answerSourceIds = [...new Set([...parsed.sourceIds,...requestedClauseSources.map(source=>source.sourceId)])];
+        const answerSourceIds = [...new Set([...parsed.sourceIds,...requestedClauseSources.map(source=>source.sourceId),...(context.xlsxBoq?[context.xlsxBoq.source.sourceId]:[])])];
         const quotedRates = quotedClauseRates(requestedClauseSources);
         const gaps=[...readingGaps.map(source=>source.reason),...(context.omittedCount?[`מסמכים שלא נכללו בהקשר: ${context.omittedCount}`]:[])];
         const reviewPages=readingGaps.flatMap(source=>source.title&&source.reviewPages?.length?[source.title+' · '+source.reviewPages.slice(0,8).map(page=>'עמוד '+page).join(', ')]:[]);
@@ -86,11 +87,11 @@ export function createConsultantHandler({load=(execution,question,previousQuesti
             ...(reviewPages.length?['עמודי מקור שמורים לבדיקה חוזרת:\n'+reviewPages.join('\n')]:[]),
             ...(identicalImages.length?['תמונות זהות המשובצות במסמכים. תוקף הגרסה דורש אסמכתה נפרדת.\n'+identicalImages.join('\n\n')]:[]),
             ...(!context.focusedMsg?['נתונים כספיים שמורים — כלל הפרויקט:\n'+`חוזה בסיס לפני מע״מ: ${amount(context.money.baseNet)}\nתמחורי חריגים מלאים כולל מע״מ: ${amount(variations.totalInclVat)}\nמלאים: ${variations.readyCount} · חסרים: ${variations.incompleteCount} · חלופות: ${variations.alternativeCount}\nאין בכך אישור לתשלום.`]:[])].join('\n\n');
-        const response=[parsed.body,...(quotedRates.length?['השיעורים בנוסח השמור:\n'+quotedRates.join('\n')]:[]),...(estimate?[renderVerifiedEstimate(estimate)]:[]),...(parsed.unknowns?.length?['מה נדרש לברר:\n'+parsed.unknowns.join('\n')]:[]),
+        const response=[parsed.body,...(context.xlsxBoq?[renderXlsxBoqLine(context.xlsxBoq.line,context.xlsxBoq.source.sourceId)]:[]),...(quotedRates.length?['השיעורים בנוסח השמור:\n'+quotedRates.join('\n')]:[]),...(estimate?[renderVerifiedEstimate(estimate)]:[]),...(parsed.unknowns?.length?['מה נדרש לברר:\n'+parsed.unknowns.join('\n')]:[]),
             ...(parsed.hasUnverifiedFacts?['חלק מן הפרטים לא אומת מול המקורות. הפרטים האלה אינם נכללים בתשובה.']:[]),
             ...(gaps.length?['ההקשר מוגבל לחומר שנקרא ונבחר. פירוט המקורות והמגבלות זמין בנפרד.']:[]),
             ...(parsed.nextActions?.length?['צעדים מוצעים:\n'+parsed.nextActions.join('\n')]:[])].join('\n\n');
-        return {result:{success:true,question,response,details,displayVersion:'consultant-v2',sourceIds:answerSourceIds,answeredAt:new Date().toISOString(),...(context.boqRows?.length&&!asksForAuthority?{boqRows:context.boqRows}:{}),...(estimate?{estimate}:{}),...(asksForAuthority||context.focusedMsg?{writingSources:relevantSources.filter(source=>answerSourceIds.includes(source.sourceId))}:{})} as unknown as JsonObject,effects:[]};
+        return {result:{success:true,question,response,details,displayVersion:'consultant-v2',sourceIds:answerSourceIds,answeredAt:new Date().toISOString(),...(context.boqRows?.length&&!asksForAuthority?{boqRows:context.boqRows}:{}),...(estimate?{estimate}:{}),...(context.xlsxBoq?{xlsxSources:[context.xlsxBoq.reading]}:{}),...(asksForAuthority||context.focusedMsg||context.xlsxBoq?{writingSources:relevantSources.filter(source=>answerSourceIds.includes(source.sourceId))}:{})} as unknown as JsonObject,effects:[]};
     }
 };}
 export const consultantHandler=createConsultantHandler();

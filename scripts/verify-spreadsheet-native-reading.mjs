@@ -3,6 +3,7 @@ const require=createRequire(import.meta.url),{zipSync,strToU8}=createRequire(req
 const {prepareDocumentAnalysisInput}=await import('../src/utils/document-text-extraction.ts');
 const {extractXlsxSource}=await import('../src/utils/xlsx-source-extraction.ts');
 const {buildXlsxSourceManifest}=await import('../src/utils/xlsx-source-manifest.ts');
+const {selectXlsxBoqLine,renderXlsxBoqLine}=await import('../src/utils/consultant-xlsx-boq.ts');
 const ns='http://schemas.openxmlformats.org/spreadsheetml/2006/main',rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const escaped=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
 const row=(n,cells)=>'<row r="'+n+'">'+cells.map(([ref,value])=>'<c r="'+ref+'" t="inlineStr"><is><t xml:space="preserve">'+escaped(value)+'</t></is></c>').join('')+'</row>';
@@ -56,7 +57,7 @@ test('row evidence preserves XML coordinates, cell types and saved formula cache
   ]),
  });
  const result=await buildXlsxSourceManifest(bytes);
- assert.equal(result.nativeVerification.version,'xlsx-source-v2');
+ assert.equal(result.nativeVerification.version,'xlsx-source-v3');
  assert.deepEqual(result.nativeVerification.rows,[
   {sheet:'Quantities',row:6,cells:[
    {address:'A6',value:'Gate type & notes',kind:'text'},
@@ -85,6 +86,51 @@ test('row evidence excludes error cells and unusable formula caches',async()=>{
  });
  const result=await extractXlsxSource(bytes);
  assert.deepEqual(result.nativeRows,[{sheet:'Quantities',row:1,cells:[{address:'A1',value:'Verified row',kind:'text'}]}]);
+});
+
+
+test('a bill of quantities keeps literal inputs and an uncached scalar product distinct',async()=>{
+ const bytes=workbook([{name:'Quantities',rows:[]}],{
+  'xl/worksheets/sheet1.xml':sheetXml([
+   '<row r="9"><c r="D9"><v>2100</v></c><c r="E9"><v>210</v></c><c r="F9"><f>MMULT(D9,E9)</f></c></row>',
+   '<row r="10"><c r="D10"><v>2100</v></c><c r="E10"><v>210</v></c><c r="F10"><f>D10*E10</f><v/></c></row>',
+   '<row r="11"><c r="D11"><v>1</v></c><c r="E11"><v>2</v></c><c r="F11"><f>MMULT(D10,E11)</f></c></row>',
+   '<row r="12"><c r="D12"><f>1+1</f><v>2</v></c><c r="E12"><v>3</v></c><c r="F12"><f>D12*E12</f></c></row>',
+   '<row r="13"><c r="D13"><v>1</v></c><c r="E13"><v>2</v></c><c r="F13" t="e"><f>D13*E13</f><v>#VALUE!</v></c></row>',
+  ]),
+ });
+ const result=await extractXlsxSource(bytes);
+ assert.deepEqual(result.nativeRows.map(row=>row.row),[9,10]);
+ assert.deepEqual(result.nativeRows[0].cells,[
+  {address:'D9',value:'2100',kind:'number'},
+  {address:'E9',value:'210',kind:'number'},
+  {address:'F9',value:'=MMULT(D9,E9)',kind:'formula'},
+ ]);
+ assert.deepEqual(result.nativeRows[1].cells.at(-1),{address:'F10',value:'=D10*E10',kind:'formula'});
+});
+
+
+test('a uniquely named bill-of-quantities item can price literal cells without a cached total',async()=>{
+ const header=['סעיף','תאור',"יח'",'כמות','מחיר','סה"כ'];
+ const rows=[
+  row(5,header.map((text,i)=>[String.fromCharCode(65+i)+'5',text])),
+  row(9,[['A9','01.02.0085'],['B9','משטח בטון בעובי 12 ס"מ'],['C9','מ"ר']]).replace('</row>',
+   '<c r="D9"><v>2100</v></c><c r="E9"><v>210</v></c><c r="F9"><f>MMULT(D9,E9)</f></c></row>'),
+ ];
+ const {nativeRows,nativeText}=await extractXlsxSource(workbook([{name:'חוזה',rows}]));
+ const question='מה המחיר בסעיף 01.02.0085?';
+ const actual=selectXlsxBoqLine(nativeRows,question,nativeText);
+ assert.equal(actual.total,441000);
+ assert.deepEqual([actual.quantityCell,actual.priceCell,actual.totalCell],['D9','E9','F9']);
+ assert.equal(actual.quote,nativeText.slice(actual.start,actual.end));
+ assert.equal(actual.vatBasis,null);
+ assert.match(renderXlsxBoqLine(actual,'S2'),/2,100.*D9.*210\.00.*E9.*441,000\.00/u);
+ assert.equal(selectXlsxBoqLine(nativeRows,question,nativeText.replace('2100','2500')),null);
+ assert.equal(selectXlsxBoqLine(nativeRows,'מה מחיר 01.02.0085 וגם 01.02.0086?',nativeText),null);
+ assert.equal(selectXlsxBoqLine(nativeRows,question,nativeText+'\n'+actual.quote),null);
+ const changed=structuredClone(nativeRows);
+ changed[1].cells.at(-1).value='=D9*D9';
+ assert.equal(selectXlsxBoqLine(changed,question,nativeText),null);
 });
 
 test('unrelated comments, image parts and hyperlinks leave other rows available',async()=>{
